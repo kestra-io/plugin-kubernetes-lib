@@ -1,8 +1,10 @@
 package io.kestra.plugin.kubernetes.shared.models;
 
+import java.net.Proxy;
 import java.time.Duration;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.RunContext;
@@ -160,6 +162,26 @@ public class Connection {
     )
     @PluginProperty(secret = true, group = "connection")
     private Property<String> password;
+
+    @Schema(
+        title = "Proxy",
+        description = """
+            Proxy used for every call made to the Kubernetes API server, with optional Basic authentication.
+            Set `type` to `HTTP` (or `SOCKS`) together with `address` and `port`; the default `type: DIRECT`
+            means no proxy. An explicit proxy takes precedence over any ambient proxy configuration
+            (`kubernetes.*.proxy` system properties, `KUBERNETES_*` environment variables, kubeconfig `proxy-url`).
+            Example:
+            ```yaml
+            proxy:
+              type: HTTP
+              address: proxy.example.com
+              port: 3128
+              username: proxy-user
+              password: "{{ secret('PROXY_PASSWORD') }}"
+            ```"""
+    )
+    @PluginProperty(group = "connection")
+    private final ProxyConfiguration proxy;
 
     @Schema(
         title = "Max concurrent HTTP requests",
@@ -332,7 +354,67 @@ public class Connection {
             builder.withWebsocketPingInterval(runContext.render(websocketPingInterval).as(Duration.class).orElseThrow().toMillis());
         }
 
-        return builder.build();
+        Config config = builder.build();
+        // Applied on the built Config: ConfigBuilder.build() copies only non-empty values, so it cannot
+        // clear ambient proxy settings or set an empty password.
+        applyProxy(runContext, config);
+        return config;
+    }
+
+    /**
+     * Maps {@link #proxy} onto the built config, replacing any ambient proxy settings.
+     */
+    private void applyProxy(RunContext runContext, Config config) throws IllegalVariableEvaluationException {
+        if (proxy == null) {
+            return;
+        }
+
+        Proxy.Type type = renderOrDefault(runContext, proxy.getType(), Proxy.Type.class, Proxy.Type.DIRECT);
+        String address = renderOrDefault(runContext, proxy.getAddress(), String.class, null);
+        Integer port = renderOrDefault(runContext, proxy.getPort(), Integer.class, null);
+        String proxyUsername = renderOrDefault(runContext, proxy.getUsername(), String.class, null);
+        String proxyPassword = renderOrDefault(runContext, proxy.getPassword(), String.class, null);
+
+        // Explicit proxy config always replaces ambient fabric8 proxy settings (system props / env / kubeconfig),
+        // including credentials and the no-proxy list, so nothing ambient leaks to or bypasses the user's proxy.
+        config.setHttpProxy(null);
+        config.setHttpsProxy(null);
+        config.setProxyUsername(null);
+        config.setProxyPassword(null);
+        config.setNoProxy(new String[0]);
+
+        if (type == Proxy.Type.DIRECT) {
+            if (address != null) {
+                runContext.logger().warn("Kubernetes connection proxy address is set but proxy type is DIRECT, so the proxy is ignored. Set `type: HTTP` to use it.");
+            }
+            return;
+        }
+
+        if (address == null || address.isBlank() || port == null) {
+            throw new IllegalArgumentException("Kubernetes connection proxy of type " + type + " requires both `address` and `port`.");
+        }
+        if (address.contains("://")) {
+            throw new IllegalArgumentException("Kubernetes connection proxy `address` must be a host name or IP without a scheme; use `type` to select the protocol.");
+        }
+
+        String url = (type == Proxy.Type.SOCKS ? "socks5" : "http") + "://" + address + ":" + port;
+        config.setHttpProxy(url);
+        config.setHttpsProxy(url);
+
+        if (proxyUsername == null) {
+            if (proxyPassword != null) {
+                runContext.logger().warn("Kubernetes connection proxy password is set without a username, so it is ignored.");
+            }
+            return;
+        }
+
+        // fabric8 builds the Basic header as username + ":" + password, which would send "null" for a missing password.
+        config.setProxyUsername(proxyUsername);
+        config.setProxyPassword(proxyPassword == null ? "" : proxyPassword);
+
+        if (type == Proxy.Type.SOCKS && useOkHttpBackend(runContext)) {
+            runContext.logger().warn("Kubernetes connection proxy credentials are ignored for SOCKS proxies on the OkHttp backend (enableHttp2 / websocketPingInterval); they only work on the default Vert.x backend.");
+        }
     }
 
     /**
@@ -344,6 +426,10 @@ public class Connection {
         boolean http2 = enableHttp2 != null
             && runContext.render(enableHttp2).as(Boolean.class).orElse(false);
         return http2 || websocketPingInterval != null;
+    }
+
+    private static <T> T renderOrDefault(RunContext runContext, Property<T> prop, Class<T> clazz, T fallback) throws IllegalVariableEvaluationException {
+        return prop == null ? fallback : runContext.render(prop).as(clazz).orElse(fallback);
     }
 
     private String normalizeBase64(RunContext runContext, Property<String> prop) throws IllegalVariableEvaluationException {

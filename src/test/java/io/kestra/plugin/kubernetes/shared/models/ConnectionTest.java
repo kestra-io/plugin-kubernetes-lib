@@ -1,11 +1,13 @@
 package io.kestra.plugin.kubernetes.shared.models;
 
+import java.net.Proxy;
 import java.time.Duration;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.executions.Execution;
 import io.kestra.core.models.executions.TaskRun;
@@ -20,9 +22,10 @@ import io.kestra.core.utils.IdUtils;
 import jakarta.inject.Inject;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @KestraTest
-@Isolated // testInheritClusterConfigSeedsUnsetFieldsFromAutoConfig mutates process-global kubernetes.* system properties
+@Isolated // tests mutate process-global kubernetes.* and fabric8 proxy system properties
 class ConnectionTest {
 
     @Inject
@@ -98,6 +101,123 @@ class ConnectionTest {
         assertThat(config.getMaxConcurrentRequests()).isEqualTo(64);
         assertThat(config.getMaxConcurrentRequestsPerHost()).isEqualTo(5);
         assertThat(config.getWatchReconnectInterval()).isEqualTo(1000);
+    }
+
+    private static Connection withProxy(ProxyConfiguration proxy) {
+        return Connection.builder().proxy(proxy).build();
+    }
+
+    private static ProxyConfiguration.ProxyConfigurationBuilder httpProxy() {
+        return ProxyConfiguration.builder()
+            .type(Property.ofValue(Proxy.Type.HTTP))
+            .address(Property.ofValue("proxy.example.com"))
+            .port(Property.ofValue(3128));
+    }
+
+    @Test
+    void testHttpProxyWithCredentials() throws Exception {
+        var config = withProxy(httpProxy().username(Property.ofValue("u")).password(Property.ofValue("p")).build()).toConfig(runContext());
+
+        assertThat(config.getHttpProxy()).isEqualTo("http://proxy.example.com:3128");
+        assertThat(config.getHttpsProxy()).isEqualTo("http://proxy.example.com:3128");
+        assertThat(config.getProxyUsername()).isEqualTo("u");
+        assertThat(config.getProxyPassword()).isEqualTo("p");
+        assertThat(config.getHttpProxy()).doesNotContain("p@");
+    }
+
+    @Test
+    void testSocksProxy() throws Exception {
+        var config = withProxy(httpProxy().type(Property.ofValue(Proxy.Type.SOCKS)).build()).toConfig(runContext());
+
+        assertThat(config.getHttpProxy()).isEqualTo("socks5://proxy.example.com:3128");
+        assertThat(config.getHttpsProxy()).isEqualTo("socks5://proxy.example.com:3128");
+        assertThat(config.getProxyUsername()).isNull();
+    }
+
+    @Test
+    void testProxyUsernameWithoutPasswordUsesEmptyPassword() throws Exception {
+        var config = withProxy(httpProxy().username(Property.ofValue("u")).build()).toConfig(runContext());
+
+        assertThat(config.getProxyUsername()).isEqualTo("u");
+        assertThat(config.getProxyPassword()).isEmpty();
+    }
+
+    @Test
+    void testDirectProxyMeansNoProxy() throws Exception {
+        var config = withProxy(ProxyConfiguration.builder().build()).toConfig(runContext());
+
+        assertThat(config.getHttpProxy()).isNull();
+        assertThat(config.getHttpsProxy()).isNull();
+        assertThat(config.getProxyUsername()).isNull();
+    }
+
+    @Test
+    void testProxyRequiresAddressAndPort() {
+        var noPort = withProxy(ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.HTTP)).address(Property.ofValue("h")).build());
+        assertThatThrownBy(() -> noPort.toConfig(runContext())).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("address");
+
+        var noAddress = withProxy(ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.HTTP)).port(Property.ofValue(1)).build());
+        assertThatThrownBy(() -> noAddress.toConfig(runContext())).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testProxyAddressWithSchemeRejected() {
+        var connection = withProxy(httpProxy().address(Property.ofValue("http://proxy.example.com")).build());
+        assertThatThrownBy(() -> connection.toConfig(runContext())).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("scheme");
+    }
+
+    private void withAmbientProxy(ThrowingRunnable body) throws Exception {
+        System.setProperty("kubernetes.auth.tryKubeConfig", "false");
+        System.setProperty("kubernetes.auth.tryServiceAccount", "false");
+        System.setProperty("https.proxy", "http://ambient:8080");
+        System.setProperty("no.proxy", "localhost");
+        System.setProperty("proxy.username", "ambient-user");
+        System.setProperty("proxy.password", "ambient-pass");
+        try {
+            body.run();
+        } finally {
+            for (var k : List.of("kubernetes.auth.tryKubeConfig", "kubernetes.auth.tryServiceAccount", "https.proxy",
+                "no.proxy", "proxy.username", "proxy.password")) {
+                System.clearProperty(k);
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+
+    @Test
+    void testAmbientProxyInheritedWithoutProxyProperty() throws Exception {
+        withAmbientProxy(() -> {
+            var config = Connection.builder().build().toConfig(runContext(), true);
+            assertThat(config.getHttpsProxy()).as("https=%s http=%s user=%s no=%s", config.getHttpsProxy(), config.getHttpProxy(), config.getProxyUsername(), java.util.Arrays.toString(config.getNoProxy())).isEqualTo("http://ambient:8080");
+        });
+    }
+
+    @Test
+    void testDirectProxyClearsAmbientProxy() throws Exception {
+        withAmbientProxy(() -> {
+            var config = withProxy(ProxyConfiguration.builder().build()).toConfig(runContext(), true);
+            assertThat(config.getHttpProxy()).isNull();
+            assertThat(config.getHttpsProxy()).isNull();
+            assertThat(config.getProxyUsername()).isNull();
+            assertThat(config.getProxyPassword()).isNull();
+            assertThat(config.getNoProxy()).isNullOrEmpty();
+        });
+    }
+
+    @Test
+    void testExplicitProxyOverridesAmbientProxy() throws Exception {
+        withAmbientProxy(() -> {
+            var config = withProxy(httpProxy().build()).toConfig(runContext(), true);
+            assertThat(config.getHttpsProxy()).isEqualTo("http://proxy.example.com:3128");
+            assertThat(config.getHttpProxy()).isEqualTo("http://proxy.example.com:3128");
+            assertThat(config.getProxyUsername()).isNull();
+            assertThat(config.getProxyPassword()).isNull();
+            assertThat(config.getNoProxy()).isNullOrEmpty();
+        });
     }
 
     private RunContext runContext() {
