@@ -355,65 +355,68 @@ public class Connection {
             builder.withWebsocketPingInterval(runContext.render(websocketPingInterval).as(Duration.class).orElseThrow().toMillis());
         }
 
-        Config config = builder.build();
-        // Applied on the built Config: ConfigBuilder.build() copies only non-empty values, so it cannot
-        // clear ambient proxy settings or set an empty password.
+        var config = builder.build();
+        // Applied post-build: ConfigBuilder.build() skips empty values, so it can't clear ambient proxy or set an empty password.
         applyProxy(runContext, config);
         return config;
     }
 
-    /**
-     * Maps {@link #proxy} onto the built config, replacing any ambient proxy settings.
-     */
     private void applyProxy(RunContext runContext, Config config) throws IllegalVariableEvaluationException {
         if (proxy == null) {
             return;
         }
 
-        Proxy.Type type = renderOrDefault(runContext, proxy.getType(), Proxy.Type.class, Proxy.Type.DIRECT);
-        String address = renderOrDefault(runContext, proxy.getAddress(), String.class, null);
-        Integer port = renderOrDefault(runContext, proxy.getPort(), Integer.class, null);
-        String proxyUsername = renderOrDefault(runContext, proxy.getUsername(), String.class, null);
-        String proxyPassword = renderOrDefault(runContext, proxy.getPassword(), String.class, null);
+        var rType = renderOrDefault(runContext, proxy.getType(), Proxy.Type.class, Proxy.Type.DIRECT);
+        var rAddress = renderOrDefault(runContext, proxy.getAddress(), String.class, null);
+        var rPort = renderOrDefault(runContext, proxy.getPort(), Integer.class, null);
+        var rUsername = renderOrDefault(runContext, proxy.getUsername(), String.class, null);
+        var rPassword = renderOrDefault(runContext, proxy.getPassword(), String.class, null);
 
-        // Explicit proxy config always replaces ambient fabric8 proxy settings (system props / env / kubeconfig),
-        // including credentials and the no-proxy list, so nothing ambient leaks to or bypasses the user's proxy.
+        // Explicit proxy config replaces all ambient fabric8 proxy settings so none leak to or bypass it.
         config.setHttpProxy(null);
         config.setHttpsProxy(null);
         config.setProxyUsername(null);
         config.setProxyPassword(null);
         config.setNoProxy(new String[0]);
 
-        if (type == Proxy.Type.DIRECT) {
-            if (address != null) {
+        if (rType == Proxy.Type.DIRECT) {
+            if (rAddress != null) {
                 runContext.logger().warn("Kubernetes connection proxy address is set but proxy type is DIRECT, so the proxy is ignored. Set `type: HTTP` to use it.");
             }
             return;
         }
 
-        if (address == null || address.isBlank() || port == null) {
-            throw new IllegalArgumentException("Kubernetes connection proxy of type " + type + " requires both `address` and `port`.");
+        if (rAddress == null || rAddress.isBlank() || rPort == null) {
+            throw new IllegalArgumentException("Kubernetes connection proxy of type " + rType + " requires both `address` and `port`.");
         }
-        if (address.contains("://")) {
+        // Messages below must not echo the address: it may contain credentials.
+        if (rAddress.contains("://")) {
             throw new IllegalArgumentException("Kubernetes connection proxy `address` must be a host name or IP without a scheme; use `type` to select the protocol.");
         }
+        if (rAddress.contains("@") || rAddress.contains("/")) {
+            throw new IllegalArgumentException("Kubernetes connection proxy `address` must be a bare host name or IP, without credentials (`@`) or a path (`/`); use `username` and `password` for credentials.");
+        }
+        if (rPort < 1 || rPort > 65535) {
+            throw new IllegalArgumentException("Kubernetes connection proxy `port` must be between 1 and 65535.");
+        }
 
-        String url = (type == Proxy.Type.SOCKS ? "socks5" : "http") + "://" + address + ":" + port;
+        var host = rAddress.contains(":") && !rAddress.startsWith("[") ? "[" + rAddress + "]" : rAddress;
+        var url = (rType == Proxy.Type.SOCKS ? "socks5" : "http") + "://" + host + ":" + rPort;
         config.setHttpProxy(url);
         config.setHttpsProxy(url);
 
-        if (proxyUsername == null) {
-            if (proxyPassword != null) {
+        if (rUsername == null) {
+            if (rPassword != null) {
                 runContext.logger().warn("Kubernetes connection proxy password is set without a username, so it is ignored.");
             }
             return;
         }
 
         // fabric8 builds the Basic header as username + ":" + password, which would send "null" for a missing password.
-        config.setProxyUsername(proxyUsername);
-        config.setProxyPassword(proxyPassword == null ? "" : proxyPassword);
+        config.setProxyUsername(rUsername);
+        config.setProxyPassword(rPassword == null ? "" : rPassword);
 
-        if (type == Proxy.Type.SOCKS && useOkHttpBackend(runContext)) {
+        if (rType == Proxy.Type.SOCKS && useOkHttpBackend(runContext)) {
             runContext.logger().warn("Kubernetes connection proxy credentials are ignored for SOCKS proxies on the OkHttp backend (enableHttp2 / websocketPingInterval); they only work on the default Vert.x backend.");
         }
     }

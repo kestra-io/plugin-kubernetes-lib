@@ -31,6 +31,8 @@ import io.kestra.core.runners.RunContextFactory;
 import io.kestra.core.utils.IdUtils;
 import io.kestra.plugin.kubernetes.shared.services.ClientService;
 
+import io.fabric8.kubernetes.api.model.PodListBuilder;
+import io.fabric8.kubernetes.client.Config;
 import io.fabric8.kubernetes.client.ConfigBuilder;
 import io.fabric8.kubernetes.client.server.mock.KubernetesMockServer;
 import jakarta.inject.Inject;
@@ -54,7 +56,7 @@ class ConnectionProxyTest {
         mockServer = new KubernetesMockServer(false);
         mockServer.init();
         mockServer.expect().get().withPath("/api/v1/namespaces/default/pods")
-            .andReturn(200, new io.fabric8.kubernetes.api.model.PodListBuilder().build()).always();
+            .andReturn(200, new PodListBuilder().build()).always();
         proxy = new AuthProxy("Basic " + Base64.getEncoder().encodeToString((USER + ":" + PASSWORD).getBytes(StandardCharsets.UTF_8)));
     }
 
@@ -113,7 +115,7 @@ class ConnectionProxyTest {
         assertThat(proxy.forwarded.get()).isZero();
     }
 
-    private io.fabric8.kubernetes.client.Config config(String password) throws Exception {
+    private Config config(String password) throws Exception {
         var connection = Connection.builder()
             .masterUrl(Property.ofValue(mockServer.url("/")))
             .namespace(Property.ofValue("default"))
