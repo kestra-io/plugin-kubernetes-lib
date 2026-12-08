@@ -169,7 +169,8 @@ public class Connection {
             Proxy used for every call made to the Kubernetes API server, with optional Basic authentication.
             Set `type` to `HTTP` (or `SOCKS`) together with `address` and `port`; the default `type: DIRECT`
             means no proxy. An explicit proxy takes precedence over any ambient proxy configuration
-            (`kubernetes.*.proxy` system properties, `KUBERNETES_*` environment variables, kubeconfig `proxy-url`).
+            (`https.proxy`/`no.proxy`/`proxy.username`-style system properties, `HTTPS_PROXY`/`NO_PROXY`
+            environment variables, kubeconfig `proxy-url`).
             Example:
             ```yaml
             proxy:
