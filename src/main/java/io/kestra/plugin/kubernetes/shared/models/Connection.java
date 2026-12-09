@@ -367,7 +367,8 @@ public class Connection {
         }
 
         var rType = renderOrDefault(runContext, proxy.getType(), Proxy.Type.class, Proxy.Type.DIRECT);
-        var rAddress = renderOrDefault(runContext, proxy.getAddress(), String.class, null);
+        var rawAddress = renderOrDefault(runContext, proxy.getAddress(), String.class, null);
+        var rAddress = rawAddress == null ? null : rawAddress.strip();
         var rPort = renderOrDefault(runContext, proxy.getPort(), Integer.class, null);
         var rUsername = renderOrDefault(runContext, proxy.getUsername(), String.class, null);
         var rPassword = renderOrDefault(runContext, proxy.getPassword(), String.class, null);
@@ -396,7 +397,8 @@ public class Connection {
         if (rAddress.contains("@") || rAddress.contains("/")) {
             throw new IllegalArgumentException("Kubernetes connection proxy `address` must be a bare host name or IP, without credentials (`@`) or a path (`/`); use `username` and `password` for credentials.");
         }
-        if (rAddress.chars().filter(c -> c == ':').count() == 1) {
+        // Rejects host:port and [ipv6]:port; a bare IPv6 literal has several colons and no brackets.
+        if (rAddress.chars().filter(c -> c == ':').count() == 1 || (rAddress.startsWith("[") && !rAddress.endsWith("]"))) {
             throw new IllegalArgumentException("Kubernetes connection proxy `address` must not contain a port; set it in `port`.");
         }
         if (rPort < 1 || rPort > 65535) {

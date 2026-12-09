@@ -9,15 +9,10 @@ import org.junit.jupiter.api.parallel.Isolated;
 
 import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
-import io.kestra.core.models.executions.Execution;
-import io.kestra.core.models.executions.TaskRun;
-import io.kestra.core.models.flows.Flow;
-import io.kestra.core.models.flows.State;
 import io.kestra.core.models.property.Property;
-import io.kestra.core.models.tasks.Task;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.runners.RunContextFactory;
-import io.kestra.core.utils.IdUtils;
+import io.kestra.plugin.kubernetes.shared.TestRunContexts;
 
 import jakarta.inject.Inject;
 
@@ -207,6 +202,25 @@ class ConnectionTest {
     }
 
     @Test
+    void testProxyBracketedIpv6WithPortRejected() {
+        var connection = withProxy(httpProxy().address(Property.ofValue("[::1]:3128")).build());
+
+        assertThatThrownBy(() -> connection.toConfig(runContext()))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("`port`")
+            .hasMessageNotContaining("::1");
+    }
+
+    @Test
+    void testProxyAddressIsTrimmed() throws Exception {
+        var config = withProxy(httpProxy().address(Property.ofValue("  proxy.example.com \n")).build()).toConfig(runContext());
+        assertThat(config.getHttpProxy()).isEqualTo("http://proxy.example.com:3128");
+
+        var ipv6 = withProxy(httpProxy().address(Property.ofValue(" [::1] ")).build()).toConfig(runContext());
+        assertThat(ipv6.getHttpProxy()).isEqualTo("http://[::1]:3128");
+    }
+
+    @Test
     void testProxyPasswordWithoutUsernameSetsNoCredentials() throws Exception {
         var config = withProxy(httpProxy().password(Property.ofValue("p")).build()).toConfig(runContext());
 
@@ -288,39 +302,6 @@ class ConnectionTest {
     }
 
     private RunContext runContext() {
-        var task = new Task() {
-            @Override
-            public String getId() {
-                return "test-task";
-            }
-
-            @Override
-            public String getType() {
-                return "Task";
-            }
-        };
-        var taskRunId = IdUtils.create();
-        var taskRun = TaskRun.builder()
-            .id(taskRunId)
-            .taskId("test-task")
-            .flowId("test-flow")
-            .namespace("test-ns")
-            .executionId("test-execution")
-            .state(new State().withState(State.Type.RUNNING))
-            .build();
-        var flow = Flow.builder()
-            .id("test-flow")
-            .namespace("test-ns")
-            .revision(1)
-            .tasks(List.of(task))
-            .build();
-        var execution = Execution.builder()
-            .flowId("test-flow")
-            .namespace("test-ns")
-            .id("test-execution")
-            .taskRunList(List.of(taskRun))
-            .state(new State().withState(State.Type.RUNNING))
-            .build();
-        return runContextFactory.of(flow, task, execution, taskRun);
+        return TestRunContexts.of(runContextFactory);
     }
 }

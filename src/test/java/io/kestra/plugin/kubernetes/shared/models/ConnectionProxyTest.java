@@ -3,7 +3,6 @@ package io.kestra.plugin.kubernetes.shared.models;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.Proxy;
 import java.net.ServerSocket;
@@ -11,7 +10,6 @@ import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
-import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
@@ -20,15 +18,10 @@ import org.junit.jupiter.api.Test;
 
 import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
-import io.kestra.core.models.executions.Execution;
-import io.kestra.core.models.executions.TaskRun;
-import io.kestra.core.models.flows.Flow;
-import io.kestra.core.models.flows.State;
 import io.kestra.core.models.property.Property;
-import io.kestra.core.models.tasks.Task;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.runners.RunContextFactory;
-import io.kestra.core.utils.IdUtils;
+import io.kestra.plugin.kubernetes.shared.TestRunContexts;
 import io.kestra.plugin.kubernetes.shared.services.ClientService;
 
 import io.fabric8.kubernetes.api.model.PodListBuilder;
@@ -131,34 +124,7 @@ class ConnectionProxyTest {
     }
 
     private RunContext runContext() {
-        var task = new Task() {
-            @Override
-            public String getId() {
-                return "test-task";
-            }
-
-            @Override
-            public String getType() {
-                return "Task";
-            }
-        };
-        var taskRun = TaskRun.builder()
-            .id(IdUtils.create())
-            .taskId("test-task")
-            .flowId("test-flow")
-            .namespace("test-ns")
-            .executionId("test-execution")
-            .state(new State().withState(State.Type.RUNNING))
-            .build();
-        var flow = Flow.builder().id("test-flow").namespace("test-ns").revision(1).tasks(List.of(task)).build();
-        var execution = Execution.builder()
-            .flowId("test-flow")
-            .namespace("test-ns")
-            .id("test-execution")
-            .taskRunList(List.of(taskRun))
-            .state(new State().withState(State.Type.RUNNING))
-            .build();
-        return runContextFactory.of(flow, task, execution, taskRun);
+        return TestRunContexts.of(runContextFactory);
     }
 
     /**
@@ -246,7 +212,7 @@ class ConnectionProxyTest {
                     var uri = URI.create(requestLine[1]);
                     var path = uri.getRawPath() + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
                     var forward = new StringBuilder(requestLine[0]).append(' ').append(path).append(' ').append(requestLine[2]).append("\r\n");
-                    for (int i = 1; i < lines.length; i++) {
+                    for (var i = 1; i < lines.length; i++) {
                         var lower = lines[i].toLowerCase();
                         if (!lower.startsWith("proxy-authorization:") && !lower.startsWith("proxy-connection:") && !lower.startsWith("connection:")) {
                             forward.append(lines[i]).append("\r\n");
@@ -294,7 +260,7 @@ class ConnectionProxyTest {
 
         private static void copy(Socket from, Socket to) {
             try {
-                OutputStream o = to.getOutputStream();
+                var o = to.getOutputStream();
                 from.getInputStream().transferTo(o);
                 o.flush();
                 to.shutdownOutput();
