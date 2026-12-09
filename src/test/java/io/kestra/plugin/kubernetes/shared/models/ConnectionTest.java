@@ -197,6 +197,16 @@ class ConnectionTest {
     }
 
     @Test
+    void testProxyAddressWithPortRejected() {
+        var connection = withProxy(httpProxy().address(Property.ofValue("proxy.example.com:3128")).build());
+
+        assertThatThrownBy(() -> connection.toConfig(runContext()))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("`port`")
+            .hasMessageNotContaining("proxy.example.com");
+    }
+
+    @Test
     void testProxyPasswordWithoutUsernameSetsNoCredentials() throws Exception {
         var config = withProxy(httpProxy().password(Property.ofValue("p")).build()).toConfig(runContext());
 

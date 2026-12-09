@@ -214,8 +214,8 @@ class ConnectionProxyTest {
                     }
                     var lines = head.split("\r\n");
                     String auth = null;
-                    int contentLength = 0;
-                    for (int i = 1; i < lines.length; i++) {
+                    var contentLength = 0;
+                    for (var i = 1; i < lines.length; i++) {
                         var lower = lines[i].toLowerCase();
                         if (lower.startsWith("proxy-authorization:")) {
                             auth = lines[i].substring(lines[i].indexOf(':') + 1).trim();

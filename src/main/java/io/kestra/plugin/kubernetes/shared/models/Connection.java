@@ -396,6 +396,9 @@ public class Connection {
         if (rAddress.contains("@") || rAddress.contains("/")) {
             throw new IllegalArgumentException("Kubernetes connection proxy `address` must be a bare host name or IP, without credentials (`@`) or a path (`/`); use `username` and `password` for credentials.");
         }
+        if (rAddress.chars().filter(c -> c == ':').count() == 1) {
+            throw new IllegalArgumentException("Kubernetes connection proxy `address` must not contain a port; set it in `port`.");
+        }
         if (rPort < 1 || rPort > 65535) {
             throw new IllegalArgumentException("Kubernetes connection proxy `port` must be between 1 and 65535.");
         }
