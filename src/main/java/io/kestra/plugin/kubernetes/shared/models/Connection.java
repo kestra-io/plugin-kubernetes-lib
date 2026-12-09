@@ -1,8 +1,10 @@
 package io.kestra.plugin.kubernetes.shared.models;
 
+import java.net.Proxy;
 import java.time.Duration;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.RunContext;
@@ -160,6 +162,27 @@ public class Connection {
     )
     @PluginProperty(secret = true, group = "connection")
     private Property<String> password;
+
+    @Schema(
+        title = "Proxy",
+        description = """
+            Proxy used for every call made to the Kubernetes API server, with optional Basic authentication.
+            Set `type` to `HTTP` (or `SOCKS`) together with `address` and `port`; the default `type: DIRECT`
+            means no proxy. An explicit proxy takes precedence over any ambient proxy configuration
+            (`https.proxy`/`no.proxy`/`proxy.username`-style system properties, `HTTPS_PROXY`/`NO_PROXY`
+            environment variables, kubeconfig `proxy-url`).
+            Example:
+            ```yaml
+            proxy:
+              type: HTTP
+              address: proxy.example.com
+              port: 3128
+              username: proxy-user
+              password: "{{ secret('PROXY_PASSWORD') }}"
+            ```"""
+    )
+    @PluginProperty(group = "connection")
+    private final ProxyConfiguration proxy;
 
     @Schema(
         title = "Max concurrent HTTP requests",
@@ -332,7 +355,75 @@ public class Connection {
             builder.withWebsocketPingInterval(runContext.render(websocketPingInterval).as(Duration.class).orElseThrow().toMillis());
         }
 
-        return builder.build();
+        var config = builder.build();
+        // Applied post-build: ConfigBuilder.build() skips empty values, so it can't clear ambient proxy or set an empty password.
+        applyProxy(runContext, config);
+        return config;
+    }
+
+    private void applyProxy(RunContext runContext, Config config) throws IllegalVariableEvaluationException {
+        if (proxy == null) {
+            return;
+        }
+
+        var rType = renderOrDefault(runContext, proxy.getType(), Proxy.Type.class, Proxy.Type.DIRECT);
+        var rawAddress = renderOrDefault(runContext, proxy.getAddress(), String.class, null);
+        var rAddress = rawAddress == null ? null : rawAddress.strip();
+        var rPort = renderOrDefault(runContext, proxy.getPort(), Integer.class, null);
+        var rUsername = renderOrDefault(runContext, proxy.getUsername(), String.class, null);
+        var rPassword = renderOrDefault(runContext, proxy.getPassword(), String.class, null);
+
+        // Explicit proxy config replaces all ambient fabric8 proxy settings so none leak to or bypass it.
+        config.setHttpProxy(null);
+        config.setHttpsProxy(null);
+        config.setProxyUsername(null);
+        config.setProxyPassword(null);
+        config.setNoProxy(new String[0]);
+
+        if (rType == Proxy.Type.DIRECT) {
+            if (rAddress != null) {
+                runContext.logger().warn("Kubernetes connection proxy address is set but proxy type is DIRECT, so the proxy is ignored. Set `type: HTTP` to use it.");
+            }
+            return;
+        }
+
+        if (rAddress == null || rAddress.isBlank() || rPort == null) {
+            throw new IllegalArgumentException("Kubernetes connection proxy of type " + rType + " requires both `address` and `port`.");
+        }
+        // Messages below must not echo the address: it may contain credentials.
+        if (rAddress.contains("://")) {
+            throw new IllegalArgumentException("Kubernetes connection proxy `address` must be a host name or IP without a scheme; use `type` to select the protocol.");
+        }
+        if (rAddress.contains("@") || rAddress.contains("/")) {
+            throw new IllegalArgumentException("Kubernetes connection proxy `address` must be a bare host name or IP, without credentials (`@`) or a path (`/`); use `username` and `password` for credentials.");
+        }
+        // Rejects host:port and [ipv6]:port; a bare IPv6 literal has several colons and no brackets.
+        if (rAddress.chars().filter(c -> c == ':').count() == 1 || (rAddress.startsWith("[") && !rAddress.endsWith("]"))) {
+            throw new IllegalArgumentException("Kubernetes connection proxy `address` must not contain a port; set it in `port`.");
+        }
+        if (rPort < 1 || rPort > 65535) {
+            throw new IllegalArgumentException("Kubernetes connection proxy `port` must be between 1 and 65535.");
+        }
+
+        var host = rAddress.contains(":") && !rAddress.startsWith("[") ? "[" + rAddress + "]" : rAddress;
+        var url = (rType == Proxy.Type.SOCKS ? "socks5" : "http") + "://" + host + ":" + rPort;
+        config.setHttpProxy(url);
+        config.setHttpsProxy(url);
+
+        if (rUsername == null) {
+            if (rPassword != null) {
+                runContext.logger().warn("Kubernetes connection proxy password is set without a username, so it is ignored.");
+            }
+            return;
+        }
+
+        // fabric8 builds the Basic header as username + ":" + password, which would send "null" for a missing password.
+        config.setProxyUsername(rUsername);
+        config.setProxyPassword(rPassword == null ? "" : rPassword);
+
+        if (rType == Proxy.Type.SOCKS && useOkHttpBackend(runContext)) {
+            runContext.logger().warn("Kubernetes connection proxy credentials are ignored for SOCKS proxies on the OkHttp backend (enableHttp2 / websocketPingInterval); they only work on the default Vert.x backend.");
+        }
     }
 
     /**
@@ -344,6 +435,10 @@ public class Connection {
         boolean http2 = enableHttp2 != null
             && runContext.render(enableHttp2).as(Boolean.class).orElse(false);
         return http2 || websocketPingInterval != null;
+    }
+
+    private static <T> T renderOrDefault(RunContext runContext, Property<T> prop, Class<T> clazz, T fallback) throws IllegalVariableEvaluationException {
+        return prop == null ? fallback : runContext.render(prop).as(clazz).orElse(fallback);
     }
 
     private String normalizeBase64(RunContext runContext, Property<String> prop) throws IllegalVariableEvaluationException {
