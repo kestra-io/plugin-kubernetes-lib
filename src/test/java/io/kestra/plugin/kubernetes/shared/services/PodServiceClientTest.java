@@ -14,7 +14,6 @@ import jakarta.inject.Inject;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-// fabric8 counts the whole input file transfer against uploadRequestTimeout, so any finite value caps file size (kestra#8142)
 @KestraTest
 class PodServiceClientTest {
     @Inject

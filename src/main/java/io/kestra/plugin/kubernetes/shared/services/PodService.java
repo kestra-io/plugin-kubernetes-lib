@@ -64,7 +64,7 @@ public final class PodService {
     // Default exec WebSocket timeout in fabric8 is 10s, which is too short for pods with security contexts
     private static final int REQUEST_TIMEOUT_MS = 30_000;
 
-    // fabric8 counts the whole upload stream against this deadline (default 120s), which caps input file size. The task timeout bounds it instead.
+    // fabric8 starts this deadline before streaming (default 120s), which caps input file size, so only the task timeout bounds a stuck upload
     private static final int UPLOAD_REQUEST_TIMEOUT_MS = Integer.MAX_VALUE;
 
     // 0 means "don't wait at all"; 30s gives the pod time to become ready before exec connections are established
