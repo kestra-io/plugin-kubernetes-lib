@@ -28,6 +28,7 @@ import io.kestra.core.models.tasks.runners.AbstractLogConsumer;
 public class LoggingOutputStream extends java.io.OutputStream {
     private final AbstractLogConsumer logConsumer;
     private volatile Instant lastTimestamp;
+    private volatile Instant resumeFloor;
     private final Set<Integer> writtenLogs = Collections.synchronizedSet(new HashSet<>());
     private final ByteArrayOutputStream baos = new ByteArrayOutputStream();
 
@@ -52,6 +53,14 @@ public class LoggingOutputStream extends java.io.OutputStream {
     public Instant getLastTimestamp() {
         // volatile read is sufficient - send() is the only writer, under its own lock
         return lastTimestamp;
+    }
+
+    /** Drops lines timestamped at or before {@code floor} and seeds {@link #getLastTimestamp()} with it. */
+    public void resumeAfter(Instant floor) {
+        this.resumeFloor = floor;
+        if (lastTimestamp == null || floor.isAfter(lastTimestamp)) {
+            lastTimestamp = floor;
+        }
     }
 
     @Override
@@ -113,6 +122,9 @@ public class LoggingOutputStream extends java.io.OutputStream {
 
         try {
             Instant newTimestamp = Instant.parse(parts.get(0));
+            if (resumeFloor != null && !newTimestamp.isAfter(resumeFloor)) {
+                return;
+            }
             // Only update lastTimestamp if the new timestamp is newer (handles out-of-order log arrivals)
             if (lastTimestamp == null || newTimestamp.isAfter(lastTimestamp)) {
                 lastTimestamp = newTimestamp;

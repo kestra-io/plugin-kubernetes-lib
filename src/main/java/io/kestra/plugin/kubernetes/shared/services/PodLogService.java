@@ -40,12 +40,29 @@ public class PodLogService implements AutoCloseable {
     private AbstractLogConsumer logConsumer;
     private final AtomicBoolean closing = new AtomicBoolean(false);
     private Logger logger;
+    private Instant resumeFloor;
 
     public void setLogConsumer(AbstractLogConsumer logConsumer) {
         this.logConsumer = logConsumer;
         if (outputStream == null) {
-            outputStream = new LoggingOutputStream(logConsumer);
+            outputStream = newOutputStream(logConsumer);
         }
+    }
+
+    /** For a resumed attempt: skips lines at or before {@code floor} and starts log requests from it. */
+    public void resumeAfter(Instant floor) {
+        this.resumeFloor = floor;
+        if (outputStream != null) {
+            outputStream.resumeAfter(floor);
+        }
+    }
+
+    private LoggingOutputStream newOutputStream(AbstractLogConsumer logConsumer) {
+        var stream = new LoggingOutputStream(logConsumer);
+        if (resumeFloor != null) {
+            stream.resumeAfter(resumeFloor);
+        }
+        return stream;
     }
 
     // Visible for testing
@@ -210,7 +227,7 @@ public class PodLogService implements AutoCloseable {
                 );
                 return;
             }
-            outputStream = new LoggingOutputStream(logConsumer);
+            outputStream = newOutputStream(logConsumer);
         }
 
         Instant lastTimestamp = outputStream.getLastTimestamp();
