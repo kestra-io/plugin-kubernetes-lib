@@ -49,7 +49,7 @@ public class PodLogService implements AutoCloseable {
         }
     }
 
-    /** For a resumed attempt: skips lines at or before {@code floor} and starts log requests from it. */
+    /** For a resumed attempt: skips lines at or before {@code floor} in every container, so lines a sidecar logged before it are not re-read. */
     public void resumeAfter(Instant floor) {
         this.resumeFloor = floor;
         if (outputStream != null) {

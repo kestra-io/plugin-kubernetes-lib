@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 import io.kestra.core.models.tasks.runners.AbstractLogConsumer;
@@ -48,16 +49,16 @@ public class LoggingOutputStream extends java.io.OutputStream {
     /**
      * Returns the most recent timestamp seen in log lines.
      *
-     * @return the most recent timestamp, or null if no timestamped logs have been written
+     * @return the most recent timestamp seen, or the resume floor if no newer line was written, or null
      */
     public Instant getLastTimestamp() {
         // volatile read is sufficient, writers (send and resumeAfter) hold the instance monitor
         return lastTimestamp;
     }
 
-    /** Drops lines timestamped at or before {@code floor} and seeds {@link #getLastTimestamp()} with it. */
+    /** Drops lines timestamped at or before {@code floor}, from every container, and seeds {@link #getLastTimestamp()} with it. */
     public synchronized void resumeAfter(Instant floor) {
-        this.resumeFloor = floor;
+        this.resumeFloor = Objects.requireNonNull(floor, "The resume floor must not be null.");
         if (lastTimestamp == null || floor.isAfter(lastTimestamp)) {
             lastTimestamp = floor;
         }
