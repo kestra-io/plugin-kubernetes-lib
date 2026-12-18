@@ -51,12 +51,12 @@ public class LoggingOutputStream extends java.io.OutputStream {
      * @return the most recent timestamp, or null if no timestamped logs have been written
      */
     public Instant getLastTimestamp() {
-        // volatile read is sufficient - send() is the only writer, under its own lock
+        // volatile read is sufficient, writers (send and resumeAfter) hold the instance monitor
         return lastTimestamp;
     }
 
     /** Drops lines timestamped at or before {@code floor} and seeds {@link #getLastTimestamp()} with it. */
-    public void resumeAfter(Instant floor) {
+    public synchronized void resumeAfter(Instant floor) {
         this.resumeFloor = floor;
         if (lastTimestamp == null || floor.isAfter(lastTimestamp)) {
             lastTimestamp = floor;
