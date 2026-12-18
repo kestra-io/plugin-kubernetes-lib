@@ -303,4 +303,37 @@ public class PodLogServiceTest {
             closer.interrupt();
         }
     }
+
+    @Test
+    void resumeAfterSeedsTheWatchSinceTime() throws Exception {
+        var floor = Instant.parse("2026-09-15T10:00:02Z");
+        var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
+        when(logBuilder.watchLog(any())).thenReturn(mock(LogWatch.class));
+        var call = logCall(logBuilder);
+
+        try (var svc = new PodLogService()) {
+            svc.resumeAfter(floor);
+            svc.watch(call.client(), call.pod(), call.consumer(), call.runContext(), "main");
+
+            verify(logBuilder, Mockito.timeout(5_000)).sinceTime(floor.plusNanos(1).toString());
+        }
+    }
+
+    @Test
+    void resumeAfterSeedsFetchFinalLogsAndSkipsAlreadyIngestedLines() throws Exception {
+        var floor = Instant.parse("2026-09-15T10:00:02Z");
+        var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
+        when(logBuilder.getLog()).thenReturn("2026-09-15T10:00:01Z before\n2026-09-15T10:00:03Z after\n");
+        var call = logCall(logBuilder);
+
+        try (var svc = new PodLogService()) {
+            svc.setLogConsumer(call.consumer());
+            svc.resumeAfter(floor);
+            svc.fetchFinalLogs(call.client(), call.pod(), call.runContext());
+        }
+
+        verify(logBuilder).sinceTime(floor.minus(Duration.ofSeconds(60)).toString());
+        verify(call.consumer()).accept("after", false);
+        verify(call.consumer(), Mockito.never()).accept("before", false);
+    }
 }
