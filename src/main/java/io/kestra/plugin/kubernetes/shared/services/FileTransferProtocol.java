@@ -15,13 +15,18 @@ public final class FileTransferProtocol {
     public static final String SIDECAR_FILES_CONTAINER_NAME = "out-files";
     public static final String FILES_VOLUME_NAME = "kestra-files";
     public static final String FILES_MOUNT_PATH = "/kestra";
-    public static final String WORKING_DIR = "/kestra/working-dir";
+    public static final String WORKING_DIR = FILES_MOUNT_PATH + "/working-dir";
 
     /** Uploaded to the init container once the input files are in place. */
     public static final String READY_MARKER = "ready";
 
     /** Uploaded to the sidecar once the task is done so it can exit. */
     public static final String ENDED_MARKER = "ended";
+
+    /** Path of the marker file inside the file-transfer containers. */
+    public static String markerPath(String marker) {
+        return FILES_MOUNT_PATH + "/" + marker;
+    }
 
     /**
      * Command that blocks a file-transfer container until the given marker file appears.
@@ -34,7 +39,7 @@ public final class FileTransferProtocol {
         }
 
         var script = "echo 'waiting to be " + marker + "!'\n" +
-            "while [ ! -f " + FILES_MOUNT_PATH + "/" + marker + " ]\n" +
+            "while [ ! -f " + markerPath(marker) + " ]\n" +
             "do\n" +
             "  sleep 0.5\n" +
             (READY_MARKER.equals(marker) ? "echo '* still waiting!'\n" : "") +

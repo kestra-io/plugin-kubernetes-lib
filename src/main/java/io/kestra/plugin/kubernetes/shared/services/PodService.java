@@ -49,8 +49,8 @@ import io.fabric8.kubernetes.client.dsl.ContainerResource;
 import io.fabric8.kubernetes.client.dsl.PodResource;
 
 import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.ENDED_MARKER;
-import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.FILES_MOUNT_PATH;
 import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.INIT_FILES_CONTAINER_NAME;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.markerPath;
 import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.READY_MARKER;
 import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.SIDECAR_FILES_CONTAINER_NAME;
 
@@ -1238,7 +1238,7 @@ public final class PodService {
                 return podResource
                     .inContainer(container)
                     .withReadyWaitTimeout(0)
-                    .file(FILES_MOUNT_PATH + "/" + marker)
+                    .file(markerPath(marker))
                     .upload(markerFile.toPath());
             }
         );

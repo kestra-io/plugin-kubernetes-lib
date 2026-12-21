@@ -21,6 +21,12 @@ class FileTransferProtocolTest {
     }
 
     @Test
+    void markerPathIsStable() {
+        assertThat(FileTransferProtocol.markerPath("ready"), is("/kestra/ready"));
+        assertThat(FileTransferProtocol.markerPath("ended"), is("/kestra/ended"));
+    }
+
+    @Test
     void readyMarkerCommandIsStable() {
         assertThat(
             FileTransferProtocol.waitForMarkerCommand("ready"),
