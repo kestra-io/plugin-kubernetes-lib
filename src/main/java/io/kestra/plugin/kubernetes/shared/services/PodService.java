@@ -48,12 +48,17 @@ import io.fabric8.kubernetes.client.KubernetesClientTimeoutException;
 import io.fabric8.kubernetes.client.dsl.ContainerResource;
 import io.fabric8.kubernetes.client.dsl.PodResource;
 
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.ENDED_MARKER;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.FILES_MOUNT_PATH;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.INIT_FILES_CONTAINER_NAME;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.READY_MARKER;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.SIDECAR_FILES_CONTAINER_NAME;
+
 public final class PodService {
     private PodService() {
     }
 
     private static final List<String> COMPLETED_PHASES = List.of(PodPhase.SUCCEEDED.value(), PodPhase.FAILED.value(), PodPhase.UNKNOWN.value()); // see https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-phase
-    private static final String SIDECAR_FILES_CONTAINER_NAME = "out-files";
     private static final String OOM_KILLED_REASON = "OOMKilled";
     private static final String DISRUPTION_TARGET_CONDITION = "DisruptionTarget";
     private static final int SIGKILL_EXIT_CODE = 137;
@@ -77,10 +82,6 @@ public final class PodService {
 
     public static final Duration DEFAULT_RETRY_MAX_DURATION = Duration.ofSeconds(60);
     private static final Duration MARKER_EXIT_WAIT = Duration.ofSeconds(5);
-
-    private static final String INIT_FILES_CONTAINER_NAME = "init-files";
-
-    private static final String READY_MARKER = "ready";
 
     private static final Duration UPLOAD_VERIFICATION_TIMEOUT = Duration.ofSeconds(10);
 
@@ -1188,6 +1189,32 @@ public final class PodService {
         }
     }
 
+    /**
+     * Best-effort signal telling the file sidecar the task is done so it can exit.
+     *
+     * @return {@code true} only if the ended marker was uploaded; {@code false} when the pod has no sidecar or the upload failed
+     */
+    public static boolean signalSidecarEnded(RunContext runContext, KubernetesClient client, Pod pod, Logger logger) {
+        if (pod == null || pod.getSpec() == null || pod.getSpec().getContainers() == null) {
+            return false;
+        }
+
+        var hasSidecar = pod.getSpec().getContainers().stream()
+            .anyMatch(c -> SIDECAR_FILES_CONTAINER_NAME.equals(c.getName()));
+        if (!hasSidecar) {
+            return false;
+        }
+
+        try {
+            uploadMarker(runContext, podRef(client, pod), logger, ENDED_MARKER, SIDECAR_FILES_CONTAINER_NAME);
+            logger.debug("Signaled the file sidecar to end");
+            return true;
+        } catch (Exception e) {
+            logger.debug("Unable to signal the file sidecar, the pod may be terminating: {}", e.getMessage());
+            return false;
+        }
+    }
+
     public static void uploadMarker(RunContext runContext, PodResource podResource, Logger logger, String marker, String container) throws IOException {
         File markerFile = tempDir(runContext).resolve(marker).toFile();
         // The working directory can be reused across multiple run() calls sharing the same RunContext,
@@ -1211,7 +1238,7 @@ public final class PodService {
                 return podResource
                     .inContainer(container)
                     .withReadyWaitTimeout(0)
-                    .file("/kestra/" + marker)
+                    .file(FILES_MOUNT_PATH + "/" + marker)
                     .upload(markerFile.toPath());
             }
         );
