@@ -34,9 +34,9 @@ public class SideCar {
     private Property<Map<String, Object>> resources;
 
     @Schema(
-        title = "Default spec for file transfer containers",
+        title = "Default container spec for file transfer",
         description = """
-            Overrides containerDefaultSpec for the init and sidecar containers that move files. Accepts Pod container fields such as securityContext, volumeMounts, resources, and env; useful for hardening or adding mounts used only by file transfer helpers.
+            A container spec (securityContext, volumeMounts, resources, env, ...) used alongside the file-transfer helpers, the init container and the sidecar that move files. Which containers it applies to and how it combines with `containerDefaultSpec` depend on the task: see the `containerDefaultSpec` property of the task or task runner using it.
 
             Example:
             fileSidecar:
