@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 import io.kestra.core.models.tasks.runners.AbstractLogConsumer;
@@ -28,6 +29,7 @@ import io.kestra.core.models.tasks.runners.AbstractLogConsumer;
 public class LoggingOutputStream extends java.io.OutputStream {
     private final AbstractLogConsumer logConsumer;
     private volatile Instant lastTimestamp;
+    private volatile Instant resumeFloor;
     private final Set<Integer> writtenLogs = Collections.synchronizedSet(new HashSet<>());
     private final ByteArrayOutputStream baos = new ByteArrayOutputStream();
 
@@ -47,11 +49,19 @@ public class LoggingOutputStream extends java.io.OutputStream {
     /**
      * Returns the most recent timestamp seen in log lines.
      *
-     * @return the most recent timestamp, or null if no timestamped logs have been written
+     * @return the most recent timestamp seen, or the resume floor if no newer line was written, or null
      */
     public Instant getLastTimestamp() {
-        // volatile read is sufficient - send() is the only writer, under its own lock
+        // volatile read is sufficient, writers (send and resumeAfter) hold the instance monitor
         return lastTimestamp;
+    }
+
+    /** Drops lines timestamped at or before {@code floor}, from every container, and seeds {@link #getLastTimestamp()} with it. */
+    public synchronized void resumeAfter(Instant floor) {
+        this.resumeFloor = Objects.requireNonNull(floor, "The resume floor must not be null.");
+        if (lastTimestamp == null || floor.isAfter(lastTimestamp)) {
+            lastTimestamp = floor;
+        }
     }
 
     @Override
@@ -113,6 +123,9 @@ public class LoggingOutputStream extends java.io.OutputStream {
 
         try {
             Instant newTimestamp = Instant.parse(parts.get(0));
+            if (resumeFloor != null && !newTimestamp.isAfter(resumeFloor)) {
+                return;
+            }
             // Only update lastTimestamp if the new timestamp is newer (handles out-of-order log arrivals)
             if (lastTimestamp == null || newTimestamp.isAfter(lastTimestamp)) {
                 lastTimestamp = newTimestamp;
