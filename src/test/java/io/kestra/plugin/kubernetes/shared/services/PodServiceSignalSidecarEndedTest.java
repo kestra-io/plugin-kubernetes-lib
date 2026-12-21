@@ -16,6 +16,7 @@ import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodBuilder;
 import io.fabric8.kubernetes.api.model.PodList;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.fabric8.kubernetes.client.dsl.ContainerResource;
 import io.fabric8.kubernetes.client.dsl.CopyOrReadable;
 import io.fabric8.kubernetes.client.dsl.MixedOperation;
@@ -79,11 +80,12 @@ class PodServiceSignalSidecarEndedTest {
     @Test
     void shouldSwallowUploadFailure(@TempDir Path root) throws Exception {
         var podResource = Mockito.mock(PodResource.class);
-        Mockito.when(podResource.inContainer("out-files")).thenThrow(new IllegalStateException("pod is terminating"));
+        Mockito.when(podResource.inContainer("out-files")).thenThrow(new KubernetesClientException("pod gone", 404, null));
 
         var signaled = PodService.signalSidecarEnded(runContext(root), clientReturning(podResource), pod("main", "out-files"), Mockito.mock(Logger.class));
 
         assertThat(signaled, is(false));
+        Mockito.verify(podResource).inContainer("out-files");
     }
 
     @Test

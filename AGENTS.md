@@ -20,7 +20,7 @@ Single Gradle module. No plugin tasks or triggers live here, only reusable class
 Source under `io.kestra.plugin.kubernetes.shared`:
 
 - `models` — `Connection`, `OAuthTokenProvider`
-- `services` — `ClientService`, `PodService`, `PodLogService`, `InstanceService`, `LoggingOutputStream`
+- `services` — `ClientService`, `PodService`, `PodLogService`, `InstanceService`, `LoggingOutputStream`, `FileTransferProtocol`
 - `watchers` — `AbstractWatch`, `PodWatcher`
 
 ### Local rules
