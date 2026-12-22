@@ -22,10 +22,12 @@ import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.slf4j.Logger;
 
@@ -46,12 +48,17 @@ import io.fabric8.kubernetes.client.KubernetesClientTimeoutException;
 import io.fabric8.kubernetes.client.dsl.ContainerResource;
 import io.fabric8.kubernetes.client.dsl.PodResource;
 
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.ENDED_MARKER;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.INIT_FILES_CONTAINER_NAME;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.markerPath;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.READY_MARKER;
+import static io.kestra.plugin.kubernetes.shared.services.FileTransferProtocol.SIDECAR_FILES_CONTAINER_NAME;
+
 public final class PodService {
     private PodService() {
     }
 
     private static final List<String> COMPLETED_PHASES = List.of(PodPhase.SUCCEEDED.value(), PodPhase.FAILED.value(), PodPhase.UNKNOWN.value()); // see https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-phase
-    private static final String SIDECAR_FILES_CONTAINER_NAME = "out-files";
     private static final String OOM_KILLED_REASON = "OOMKilled";
     private static final String DISRUPTION_TARGET_CONDITION = "DisruptionTarget";
     private static final int SIGKILL_EXIT_CODE = 137;
@@ -62,6 +69,9 @@ public final class PodService {
     // Default exec WebSocket timeout in fabric8 is 10s, which is too short for pods with security contexts
     private static final int REQUEST_TIMEOUT_MS = 30_000;
 
+    // fabric8 starts this deadline before streaming (default 120s), which caps input file size, so only the task timeout bounds a stuck upload
+    private static final int UPLOAD_REQUEST_TIMEOUT_MS = Integer.MAX_VALUE;
+
     // 0 means "don't wait at all"; 30s gives the pod time to become ready before exec connections are established
     public static final int EXEC_READY_WAIT_TIMEOUT_MS = 30_000;
 
@@ -71,10 +81,7 @@ public final class PodService {
     private static final Duration CONFLICT_RETRY_MAX_DELAY = Duration.ofSeconds(2);
 
     public static final Duration DEFAULT_RETRY_MAX_DURATION = Duration.ofSeconds(60);
-
-    private static final String INIT_FILES_CONTAINER_NAME = "init-files";
-
-    private static final String READY_MARKER = "ready";
+    private static final Duration MARKER_EXIT_WAIT = Duration.ofSeconds(5);
 
     private static final Duration UPLOAD_VERIFICATION_TIMEOUT = Duration.ofSeconds(10);
 
@@ -88,6 +95,7 @@ public final class PodService {
         }
         Config config = connection.toConfig(runContext, inheritClusterConfig);
         config.setRequestTimeout(REQUEST_TIMEOUT_MS);
+        config.setUploadRequestTimeout(UPLOAD_REQUEST_TIMEOUT_MS);
         return ClientService.of(config, connection.useOkHttpBackend(runContext));
     }
 
@@ -96,32 +104,39 @@ public final class PodService {
             config = Config.autoConfigure(null);
         }
         config.setRequestTimeout(REQUEST_TIMEOUT_MS);
+        config.setUploadRequestTimeout(UPLOAD_REQUEST_TIMEOUT_MS);
         return ClientService.of(config);
     }
 
     public static Pod waitForInitContainerRunning(KubernetesClient client, Pod pod, String container, Duration waitUntilRunning) {
-        return PodService.podRef(client, pod)
+        var result = PodService.podRef(client, pod)
             .waitUntilCondition(
-                j -> j != null &&
+                terminateOnDeleted(j ->
                     j.getStatus() != null &&
                     j.getStatus().getInitContainerStatuses() != null &&
                     j.getStatus()
                         .getInitContainerStatuses()
                         .stream()
                         .filter(containerStatus -> containerStatus.getName().equals(container))
-                        .anyMatch(containerStatus -> containerStatus.getState() != null && containerStatus.getState().getRunning() != null),
+                        .anyMatch(containerStatus -> containerStatus.getState() != null && containerStatus.getState().getRunning() != null)),
                 waitUntilRunning.toSeconds(),
                 TimeUnit.SECONDS
             );
+
+        if (result == null) {
+            throw new KubernetesClientException("Pod '" + pod.getMetadata().getName() + "' no longer exists while waiting for init container to start; it was deleted or evicted outside this task, check the namespace events");
+        }
+
+        return result;
     }
 
     public static Pod waitForPodReady(KubernetesClient client, Pod pod, Duration waitUntilRunning) {
-        boolean hasSidecar = pod.getSpec().getContainers().stream()
+        var hasSidecar = pod.getSpec().getContainers().stream()
             .anyMatch(c -> SIDECAR_FILES_CONTAINER_NAME.equals(c.getName()));
 
-        return PodService.podRef(client, pod)
+        var result = PodService.podRef(client, pod)
             .waitUntilCondition(
-                j -> j != null &&
+                terminateOnDeleted(j ->
                     j.getStatus() != null && (PodPhase.FAILED.value().equals(j.getStatus().getPhase()) ||
                         (j.getStatus().getContainerStatuses() != null &&
                             j.getStatus().getContainerStatuses().stream()
@@ -139,10 +154,16 @@ public final class PodService {
                                 podCondition -> ("ContainersReady".equals(podCondition.getType()) &&
                                     (hasSidecar || "True".equals(podCondition.getStatus()))) ||
                                     ("PodCompleted".equals(podCondition.getReason()))
-                            )),
+                            ))),
                 waitUntilRunning.toSeconds(),
                 TimeUnit.SECONDS
             );
+
+        if (result == null) {
+            throw new KubernetesClientException("Pod '" + pod.getMetadata().getName() + "' no longer exists while waiting for it to be ready; it was deleted or evicted outside this task, check the namespace events");
+        }
+
+        return result;
     }
 
     public static boolean isCompletedPhase(String phase) {
@@ -161,6 +182,14 @@ public final class PodService {
             pod.getStatus().getContainerStatuses() != null &&
             pod.getStatus().getContainerStatuses().stream()
                 .anyMatch(c -> c.getState() != null && c.getState().getRunning() != null);
+    }
+
+    /**
+     * Wraps a pod predicate to accept {@code null} as terminal/deleted, ensuring that a DELETED watch
+     * event ends Fabric8's wait immediately instead of waiting out the chunk timeout.
+     */
+    private static Predicate<Pod> terminateOnDeleted(Predicate<Pod> condition) {
+        return pod -> pod == null || condition.test(pod);
     }
 
     public static Pod waitForContainersStartedOrCompleted(KubernetesClient client, Logger logger, Pod pod, Duration waitUntilRunning) {
@@ -182,20 +211,28 @@ public final class PodService {
             var waitTime = remaining.compareTo(chunk) < 0 ? remaining : chunk;
             remaining = remaining.minus(waitTime);
 
+            var watchFailed = false;
+            Pod result = null;
             try {
-                var result = podResource.waitUntilCondition(
-                    PodService::isStartedOrCompleted,
+                result = podResource.waitUntilCondition(
+                    terminateOnDeleted(PodService::isStartedOrCompleted),
                     waitTime.toSeconds(),
                     TimeUnit.SECONDS
                 );
-                if (result != null) {
-                    return result;
-                }
             } catch (KubernetesClientTimeoutException e) {
                 // chunk expired — fall through to GET check
+                watchFailed = true;
             } catch (KubernetesClientException e) {
                 // watch error — fall through to GET check
                 logger.debug("Watch error while waiting for containers to start after {}s, rechecking pod state", waitTime.toSeconds(), e);
+                watchFailed = true;
+            }
+
+            if (!watchFailed) {
+                if (result == null) {
+                    throw new KubernetesClientException("Pod was deleted while waiting for containers to start: " + pod.getMetadata().getName());
+                }
+                return result;
             }
 
             podResource = podRef(client, pod);
@@ -217,8 +254,7 @@ public final class PodService {
             logger,
             pod,
             waitRunning,
-            j -> j != null &&
-                j.getStatus() != null &&
+            j -> j.getStatus() != null &&
                 j.getStatus().getContainerStatuses() != null &&
                 j.getStatus()
                     .getContainerStatuses()
@@ -239,8 +275,7 @@ public final class PodService {
             logger,
             pod,
             waitRunning,
-            j -> j != null &&
-                j.getStatus() != null &&
+            j -> j.getStatus() != null &&
                 COMPLETED_PHASES.contains(j.getStatus().getPhase())
         );
     }
@@ -254,16 +289,26 @@ public final class PodService {
             var waitTime = remaining.compareTo(chunk) < 0 ? remaining : chunk;
             remaining = remaining.minus(waitTime);
 
+            var watchFailed = false;
+            Pod ended = null;
             try {
-                var ended = podResource.waitUntilCondition(condition, waitTime.toSeconds(), TimeUnit.SECONDS);
-                if (ended != null) {
-                    return ended;
-                }
+                ended = podResource.waitUntilCondition(terminateOnDeleted(condition), waitTime.toSeconds(), TimeUnit.SECONDS);
             } catch (KubernetesClientTimeoutException e) {
                 // chunk expired — fall through to GET check below
+                watchFailed = true;
             } catch (KubernetesClientException e) {
                 // watch error — fall through to GET check below
                 logger.debug("Watch error while waiting for pod completion, checking pod state", e);
+                watchFailed = true;
+            }
+
+            if (!watchFailed) {
+                if (ended == null) {
+                    var podName = pod.getMetadata().getName();
+                    logger.warn("Pod '{}' was deleted before reaching a terminal phase", podName);
+                    throw new KubernetesClientException("Pod was deleted before reaching a terminal phase: " + podName);
+                }
+                return ended;
             }
 
             podResource = podRef(client, pod);
@@ -498,6 +543,13 @@ public final class PodService {
         return withRetries(logger, where, call, DEFAULT_RETRY_MAX_DURATION);
     }
 
+    private static boolean is404(Throwable throwable) {
+        if (throwable instanceof KubernetesClientException kce && kce.getCode() == 404) {
+            return true;
+        }
+        return throwable != null && throwable.getCause() instanceof KubernetesClientException kce && kce.getCode() == 404;
+    }
+
     /**
      * Retry file operations with exponential backoff, capped at {@code maxDuration}. Use a shorter
      * budget on best-effort paths (e.g. output-file download from an already-failed pod) so a call
@@ -525,12 +577,16 @@ public final class PodService {
                     ? ioException
                     : new IOException("Failed to call '" + where + "'", retryFailed.getCause()))
                 .build()
-                // Stay on the result-predicate overload (rather than run(IOException.class, ...), which would
-                // narrow Failsafe's default "retry on any exception" to IOException only): fabric8 calls can
+                // The (result, throwable) overload retries any exception and a false result (fabric8 calls can
                 // throw KubernetesClientException and other non-IOException runtime errors that must still be
-                // retried the same way a bare `false` result is.
+                // retried), except a 404 KubernetesClientException (pod gone), which fails on the first attempt.
                 .run(
-                    object -> !object,
+                    (result, throwable) -> {
+                        if (is404(throwable)) {
+                            return false;
+                        }
+                        return throwable != null || (result != null && !result);
+                    },
                     () ->
                     {
                         var currentAttempt = attempt.incrementAndGet();
@@ -869,16 +925,9 @@ public final class PodService {
                 e.addSuppressed(lookupError);
                 throw e;
             }
-            boolean initContainerSucceeded = current != null &&
-                current.getStatus() != null &&
-                current.getStatus().getInitContainerStatuses() != null &&
-                current.getStatus().getInitContainerStatuses().stream()
-                    .filter(cs -> INIT_FILES_CONTAINER_NAME.equals(cs.getName()))
-                    .anyMatch(
-                        cs -> cs.getState() != null &&
-                            cs.getState().getTerminated() != null &&
-                            Integer.valueOf(0).equals(cs.getState().getTerminated().getExitCode())
-                    );
+            boolean initContainerSucceeded = terminatedState(current, INIT_FILES_CONTAINER_NAME)
+                .map(terminated -> Integer.valueOf(0).equals(terminated.getExitCode()))
+                .orElse(false);
             if (initContainerSucceeded) {
                 logger.debug("uploadMarker exec failed but init container exited with code 0, marker was received");
             } else {
@@ -946,7 +995,7 @@ public final class PodService {
             if (Thread.currentThread().isInterrupted()) {
                 throw new IOException("Upload verification for " + label + " was interrupted", e);
             }
-            logger.info("Bulk upload failed for {}, falling back to a slower upload. Reason: {}", label, e.getMessage(), e);
+            logger.warn("Bulk upload failed for {}, falling back to a slower upload. Reason: {}", label, e.getMessage(), e);
             // withRetries/countLocalFiles/withVerificationRetries above only ever throw IOException, but
             // the catch is intentionally broader (Exception) to also net any unchecked failure — wrap
             // that case rather than assume the cast always holds.
@@ -1140,6 +1189,32 @@ public final class PodService {
         }
     }
 
+    /**
+     * Best-effort signal telling the file sidecar the task is done so it can exit.
+     *
+     * @return {@code true} only if the ended marker was uploaded; {@code false} when the pod has no sidecar or the upload failed
+     */
+    public static boolean signalSidecarEnded(RunContext runContext, KubernetesClient client, Pod pod, Logger logger) {
+        if (pod == null || pod.getSpec() == null || pod.getSpec().getContainers() == null) {
+            return false;
+        }
+
+        var hasSidecar = pod.getSpec().getContainers().stream()
+            .anyMatch(c -> SIDECAR_FILES_CONTAINER_NAME.equals(c.getName()));
+        if (!hasSidecar) {
+            return false;
+        }
+
+        try {
+            uploadMarker(runContext, podRef(client, pod), logger, ENDED_MARKER, SIDECAR_FILES_CONTAINER_NAME);
+            logger.debug("Signaled the file sidecar to end");
+            return true;
+        } catch (Exception e) {
+            logger.debug("Unable to signal the file sidecar, the pod may be terminating: {}", e.getMessage());
+            return false;
+        }
+    }
+
     public static void uploadMarker(RunContext runContext, PodResource podResource, Logger logger, String marker, String container) throws IOException {
         File markerFile = tempDir(runContext).resolve(marker).toFile();
         // The working directory can be reused across multiple run() calls sharing the same RunContext,
@@ -1149,20 +1224,62 @@ public final class PodService {
             throw new IOException("Unable to create the marker file: " + markerFile.getAbsolutePath());
         }
 
+        var retrying = new AtomicBoolean(false);
         withRetries(
             logger,
             "uploadMarker",
-            () -> podResource
-                .inContainer(container)
-                .withReadyWaitTimeout(0)
-                .file("/kestra/" + marker)
-                .upload(markerFile.toPath())
+            () -> {
+                // The container exits as soon as it sees the marker, often before the exec reports success:
+                // don't exec into it again, the API server only answers 500 after ~20s.
+                if (retrying.getAndSet(true) && hasExitedSuccessfully(podResource, container)) {
+                    logger.debug("{} container already exited with code 0, {} marker was received", container, marker);
+                    return true;
+                }
+                return podResource
+                    .inContainer(container)
+                    .withReadyWaitTimeout(0)
+                    .file(markerPath(marker))
+                    .upload(markerFile.toPath());
+            }
         );
 
         if (!markerFile.delete()) {
             logger.debug("Unable to delete the marker file: {}", markerFile.getAbsolutePath());
         }
         logger.debug(marker + " marker uploaded");
+    }
+
+    // Gives the kubelet a moment to report the exit, it lags the container by about a second.
+    private static boolean hasExitedSuccessfully(PodResource podResource, String container) {
+        Pod pod;
+        try {
+            pod = podResource.waitUntilCondition(
+                p -> p == null || terminatedState(p, container).isPresent(),
+                MARKER_EXIT_WAIT.toSeconds(),
+                TimeUnit.SECONDS
+            );
+        } catch (KubernetesClientTimeoutException e) {
+            return false;
+        }
+        return terminatedState(pod, container)
+            .map(terminated -> Integer.valueOf(0).equals(terminated.getExitCode()))
+            .orElse(false);
+    }
+
+    private static Optional<ContainerStateTerminated> terminatedState(Pod pod, String container) {
+        if (pod == null || pod.getStatus() == null) {
+            return Optional.empty();
+        }
+        return Stream.concat(
+                Optional.ofNullable(pod.getStatus().getInitContainerStatuses()).orElse(List.of()).stream(),
+                Optional.ofNullable(pod.getStatus().getContainerStatuses()).orElse(List.of()).stream()
+            )
+            .filter(containerStatus -> container.equals(containerStatus.getName()))
+            .map(ContainerStatus::getState)
+            .filter(Objects::nonNull)
+            .map(ContainerState::getTerminated)
+            .filter(Objects::nonNull)
+            .findFirst();
     }
 
     /**

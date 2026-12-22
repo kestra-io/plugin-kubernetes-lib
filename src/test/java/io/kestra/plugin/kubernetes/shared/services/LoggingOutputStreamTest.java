@@ -72,6 +72,28 @@ class LoggingOutputStreamTest {
         }
     }
 
+    @Test
+    void resumeAfterDropsLinesAtOrBeforeTheFloorAndSeedsTheLastTimestamp() throws Exception {
+        var consumer = new CollectingLogConsumer();
+        var floor = Instant.parse("2026-09-15T10:00:02Z");
+
+        try (var stream = new LoggingOutputStream(consumer)) {
+            stream.resumeAfter(floor);
+            assertThat(stream.getLastTimestamp()).isEqualTo(floor);
+
+            stream.write("""
+                2026-09-15T10:00:01Z before
+                2026-09-15T10:00:02Z at
+                2026-09-15T10:00:03Z after
+                """.getBytes(StandardCharsets.UTF_8));
+            stream.flush();
+
+            assertThat(stream.getLastTimestamp()).isEqualTo(Instant.parse("2026-09-15T10:00:03Z"));
+        }
+
+        assertThat(consumer.lines).containsExactly("after");
+    }
+
     private static void write(AbstractLogConsumer consumer, String payload) throws Exception {
         try (var stream = new LoggingOutputStream(consumer)) {
             stream.write(payload.getBytes(StandardCharsets.UTF_8));
