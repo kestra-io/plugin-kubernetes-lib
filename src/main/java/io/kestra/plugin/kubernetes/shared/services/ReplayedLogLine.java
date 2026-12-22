@@ -1,5 +1,7 @@
 package io.kestra.plugin.kubernetes.shared.services;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -15,8 +17,8 @@ import io.kestra.core.serializers.JacksonMapper;
 
 /**
  * Rewrites a {@code ::{...}::} line that a previous attempt already processed: log content is removed so it is not
- * logged twice, everything else (outputs, metrics, assets, ...) is kept. Works on the JSON tree so keys unknown to
- * the compiled-against core survive. The line may carry secrets, so it is never logged.
+ * logged twice, and assets are set apart so they are not published twice. Everything else (outputs, metrics, ...) is
+ * kept. Works on the JSON tree so keys unknown to the compiled-against core survive. The line may carry secrets, so it is never logged.
  */
 final class ReplayedLogLine {
     // Same syntax as core's TaskLogLineMatcher, which does not expose it.
@@ -28,8 +30,21 @@ final class ReplayedLogLine {
     private ReplayedLogLine() {
     }
 
+    /**
+     * @param line the line to pass on, empty when nothing but log content and assets was in it
+     * @param assets the {@code assets} values removed from the line
+     */
+    record Replay(Optional<String> line, List<JsonNode> assets) {
+    }
+
     /** Empty when the message is plain text, is not valid JSON, or carries nothing but log content. */
-    static Optional<String> filter(String message) {
+    static Optional<Replay> filter(String message) {
+        var assets = new ArrayList<JsonNode>();
+        var line = filter(message, assets);
+        return line.isEmpty() && assets.isEmpty() ? Optional.empty() : Optional.of(new Replay(line, assets));
+    }
+
+    private static Optional<String> filter(String message, List<JsonNode> assets) {
         var matcher = FRAME.matcher(message);
         if (!matcher.find()) {
             return Optional.empty();
@@ -39,8 +54,11 @@ final class ReplayedLogLine {
                 return Optional.empty();
             }
             frame.remove("logs");
+            if (frame.remove("assets") instanceof ObjectNode removed) {
+                assets.add(removed);
+            }
             if (frame.get("otlp") instanceof ObjectNode otlp) {
-                removeOtlpLogContent(otlp);
+                removeOtlpLogContent(otlp, assets);
                 if (otlp.isEmpty()) {
                     frame.remove("otlp");
                 }
@@ -51,10 +69,10 @@ final class ReplayedLogLine {
         }
     }
 
-    private static void removeOtlpLogContent(ObjectNode otlp) {
+    private static void removeOtlpLogContent(ObjectNode otlp, List<JsonNode> assets) {
         prune(otlp, "resourceLogs", resourceLog ->
             prune(resourceLog, "scopeLogs", scopeLog ->
-                prune(scopeLog, "logRecords", ReplayedLogLine::keepMarkerBody)));
+                prune(scopeLog, "logRecords", logRecord -> keepMarkerBody(logRecord, assets))));
     }
 
     /** Removes the rejected elements of the array, then the array itself once empty. Returns whether it remains. */
@@ -76,11 +94,11 @@ final class ReplayedLogLine {
     }
 
     // With monitoring enabled, the lines the command printed arrive as record bodies, markers included.
-    private static boolean keepMarkerBody(JsonNode logRecord) {
+    private static boolean keepMarkerBody(JsonNode logRecord, List<JsonNode> assets) {
         if (!(logRecord.get("body") instanceof ObjectNode body)) {
             return false;
         }
-        var filtered = filter(body.path("stringValue").asText());
+        var filtered = filter(body.path("stringValue").asText(), assets);
         filtered.ifPresent(line -> body.put("stringValue", line));
         return filtered.isPresent();
     }

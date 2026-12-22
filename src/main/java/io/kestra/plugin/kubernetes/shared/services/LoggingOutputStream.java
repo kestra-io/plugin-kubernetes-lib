@@ -8,6 +8,9 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
+
+import com.fasterxml.jackson.databind.JsonNode;
 
 import io.kestra.core.models.tasks.runners.AbstractLogConsumer;
 
@@ -28,7 +31,8 @@ public class LoggingOutputStream extends java.io.OutputStream {
     private final AbstractLogConsumer logConsumer;
     private volatile Instant lastTimestamp;
     private volatile Instant resumeFloor;
-    private boolean recoverFrames;
+    // Null when the ::{...}:: lines before the floor are dropped too.
+    private Consumer<JsonNode> replayedAssets;
     private final Set<Integer> writtenLogs = Collections.synchronizedSet(new HashSet<>());
     private final ByteArrayOutputStream baos = new ByteArrayOutputStream();
 
@@ -55,18 +59,18 @@ public class LoggingOutputStream extends java.io.OutputStream {
         return lastTimestamp;
     }
 
-    /** Drops lines timestamped at or before {@code floor}, except the {@code ::{...}::} ones stripped of their log content, from every container, and seeds {@link #getLastTimestamp()} with it. */
+    /** Drops lines timestamped at or before {@code floor}, except the {@code ::{...}::} ones stripped of their log content and assets, from every container, and seeds {@link #getLastTimestamp()} with it. */
     public synchronized void resumeAfter(Instant floor) {
-        resumeAfter(floor, true);
+        resumeAfter(floor, assets -> {});
     }
 
     /**
-     * @param recoverFrames false to drop the {@code ::{...}::} lines too. Needed when they are not read before the live
+     * @param replayedAssets receives the assets of the {@code ::{...}::} lines, or null to drop these lines too. Needed when they are not read before the live
      *        ones, as an old output met later, by the overlap of the final fetch, would replace a newer value.
      */
-    synchronized void resumeAfter(Instant floor, boolean recoverFrames) {
+    synchronized void resumeAfter(Instant floor, Consumer<JsonNode> replayedAssets) {
         this.resumeFloor = Objects.requireNonNull(floor, "The resume floor must not be null.");
-        this.recoverFrames = recoverFrames;
+        this.replayedAssets = replayedAssets;
         if (lastTimestamp == null || floor.isAfter(lastTimestamp)) {
             lastTimestamp = floor;
         }
@@ -146,13 +150,14 @@ public class LoggingOutputStream extends java.io.OutputStream {
             if (lastTimestamp == null && newTimestamp.equals(resumeFloor)) {
                 lastTimestamp = resumeFloor;
             }
-            if (!recoverFrames) {
+            if (replayedAssets == null) {
                 return;
             }
             // Only the ::{...}:: lines are passed on again, the rest costs no deduplication memory.
             var replayed = ReplayedLogLine.filter(message);
             if (replayed.isPresent() && writtenLogs.add(lineWithTimestamp.hashCode())) {
-                emit(replayed.get());
+                replayed.get().assets().forEach(replayedAssets);
+                replayed.get().line().ifPresent(this::emit);
             }
             return;
         }

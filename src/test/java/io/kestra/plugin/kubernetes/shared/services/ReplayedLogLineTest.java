@@ -1,6 +1,7 @@
 package io.kestra.plugin.kubernetes.shared.services;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
@@ -14,16 +15,15 @@ class ReplayedLogLineTest {
             "::{\"outputs\":{\"key\":\"value\"}}::",
             "::{\"encryptedOutputs\":{\"key\":\"value\"}}::",
             "::{\"metrics\":[{\"name\":\"count\",\"type\":\"counter\",\"value\":1}]}::",
-            "::{\"assets\":{\"outputs\":[{\"id\":\"table\",\"type\":\"TABLE\"}]}}::",
             "::{\"checkpoints\":{\"jobId\":\"42\"}}::",
             "::{\"otlp\":{\"resourceMetrics\":[{\"scopeMetrics\":[]}]}}::",
             "::{\"otlp\":{\"resourceSpans\":[{\"scopeSpans\":[]}]}}::"
-        ).forEach(line -> assertThat(ReplayedLogLine.filter(line)).as(line).contains(line));
+        ).forEach(line -> assertThat(line(line)).as(line).contains(line));
     }
 
     @Test
     void removesLogsFromAFrame() {
-        assertThat(ReplayedLogLine.filter("::{\"outputs\":{\"a\":1},\"logs\":[{\"level\":\"INFO\",\"message\":\"hello\"}]}::"))
+        assertThat(line("::{\"outputs\":{\"a\":1},\"logs\":[{\"level\":\"INFO\",\"message\":\"hello\"}]}::"))
             .contains("::{\"outputs\":{\"a\":1}}::");
     }
 
@@ -36,8 +36,8 @@ class ReplayedLogLineTest {
             var nested = "::{\"otlp\":{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\""
                 + frame.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}}]}]}]}}::";
 
-            assertThat(ReplayedLogLine.filter(frame)).as(escaped).get().asString().matches(core).isEqualTo(frame);
-            assertThat(ReplayedLogLine.filter(nested)).as(escaped).get().asString().matches(core).isEqualTo(nested);
+            assertThat(line(frame)).as(escaped).get().asString().matches(core).isEqualTo(frame);
+            assertThat(line(nested)).as(escaped).get().asString().matches(core).isEqualTo(nested);
         });
     }
 
@@ -62,10 +62,27 @@ class ReplayedLogLineTest {
             + "{\"body\":{\"stringValue\":\"::{\\\"outputs\\\":{\\\"a\\\":1},\\\"logs\\\":[]}::\"},\"severityNumber\":9}"
             + "]}]}],\"resourceMetrics\":[{}]}}::";
 
-        assertThat(ReplayedLogLine.filter(line)).contains(
+        assertThat(line(line)).contains(
             "::{\"otlp\":{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":["
                 + "{\"body\":{\"stringValue\":\"::{\\\"outputs\\\":{\\\"a\\\":1}}::\"},\"severityNumber\":9}"
                 + "]}]}],\"resourceMetrics\":[{}]}}::"
         );
+    }
+
+    @Test
+    void setsAssetsApart() {
+        var assets = "{\"outputs\":[{\"id\":\"table\",\"type\":\"TABLE\"}]}";
+        var nested = "::{\"otlp\":{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"::{\\\"assets\\\":"
+            + assets.replace("\"", "\\\"") + "}::\"}}]}]}]}}::";
+
+        List.of("::{\"assets\":" + assets + "}::", nested).forEach(line -> assertThat(ReplayedLogLine.filter(line)).as(line).get().satisfies(replay -> {
+            assertThat(replay.line()).isEmpty();
+            assertThat(replay.assets()).extracting(Object::toString).containsExactly(assets);
+        }));
+        assertThat(line("::{\"outputs\":{\"a\":1},\"assets\":" + assets + "}::")).contains("::{\"outputs\":{\"a\":1}}::");
+    }
+
+    private static Optional<String> line(String message) {
+        return ReplayedLogLine.filter(message).flatMap(ReplayedLogLine.Replay::line);
     }
 }

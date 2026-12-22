@@ -31,6 +31,8 @@ import org.slf4j.Logger;
 public class PodLogService implements AutoCloseable {
     // Bounds how long close() waits for an in-flight tick before the caller may close the client.
     private static final long TERMINATION_TIMEOUT_SECONDS = 10;
+    // Same as the OkHttp backend, which applies the request timeout to each read.
+    private static final Duration REPLAY_STALL_TIMEOUT = Duration.ofSeconds(30);
 
     // Guarded by podLogsLock: the scheduled tick adds watches while close() drains them.
     private final List<LogWatch> podLogs = new ArrayList<>();
@@ -46,6 +48,7 @@ public class PodLogService implements AutoCloseable {
     private final AtomicBoolean closing = new AtomicBoolean(false);
     private Logger logger;
     private Instant resumeFloor;
+    private Duration replayStallTimeout = REPLAY_STALL_TIMEOUT;
 
     public void setLogConsumer(AbstractLogConsumer logConsumer) {
         this.logConsumer = logConsumer;
@@ -63,14 +66,15 @@ public class PodLogService implements AutoCloseable {
     public void resumeAfter(Instant floor) {
         this.resumeFloor = floor;
         if (outputStream != null) {
-            outputStream.resumeAfter(floor, false);
+            outputStream.resumeAfter(floor, null);
         }
     }
 
     /**
      * Like {@link #resumeAfter(Instant)}, but first reads the log of {@code containerName} from its start up to
-     * {@code floor}, so the outputs, metrics and assets of those lines reach the consumer without their log content.
-     * If that read fails or ends before {@code floor}, {@link #watch} and {@link #fetchFinalLogs} read the log from its
+     * {@code floor}, so the outputs and metrics of those lines reach the consumer without their log content.
+     * Their assets were already published, so they are only recorded for the lineage the task ends with.
+     * If that read fails, stalls or ends before {@code floor}, {@link #watch} and {@link #fetchFinalLogs} read the log from its
      * start instead, still without logging the lines up to {@code floor} again. Call it after {@link #setLogConsumer}
      * and before {@link #watch}.
      * <p>
@@ -79,16 +83,19 @@ public class PodLogService implements AutoCloseable {
     public void resumeAfter(KubernetesClient client, Pod pod, String containerName, Instant floor, RunContext runContext) {
         Objects.requireNonNull(outputStream, "setLogConsumer() must be called before resumeAfter().");
         resumeFloor = floor;
-        outputStream.resumeAfter(floor, true);
+        outputStream.resumeAfter(floor, assets -> ReplayedAssets.record(runContext, assets));
 
         try (
             var log = new BufferedInputStream(
-                PodService.podRef(client, pod)
-                    .inContainer(containerName)
-                    // See withReadyWaitTimeout(0) comment on watchLog() below.
-                    .withReadyWaitTimeout(0)
-                    .usingTimestamps()
-                    .getLogInputStream()
+                new StallGuardInputStream(
+                    PodService.podRef(client, pod)
+                        .inContainer(containerName)
+                        // See withReadyWaitTimeout(0) comment on watchLog() below.
+                        .withReadyWaitTimeout(0)
+                        .usingTimestamps()
+                        .getLogInputStream(),
+                    replayStallTimeout
+                )
             )
         ) {
             replay(log, floor);
@@ -139,7 +146,7 @@ public class PodLogService implements AutoCloseable {
     private LoggingOutputStream newOutputStream(AbstractLogConsumer logConsumer) {
         var stream = new LoggingOutputStream(logConsumer);
         if (resumeFloor != null) {
-            stream.resumeAfter(resumeFloor, false);
+            stream.resumeAfter(resumeFloor, null);
         }
         return stream;
     }
@@ -147,6 +154,11 @@ public class PodLogService implements AutoCloseable {
     // Visible for testing
     void setClock(Clock clock) {
         this.clock = clock;
+    }
+
+    // Visible for testing
+    void setReplayStallTimeout(Duration replayStallTimeout) {
+        this.replayStallTimeout = replayStallTimeout;
     }
 
     // Visible for testing
