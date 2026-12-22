@@ -28,6 +28,7 @@ public class LoggingOutputStream extends java.io.OutputStream {
     private final AbstractLogConsumer logConsumer;
     private volatile Instant lastTimestamp;
     private volatile Instant resumeFloor;
+    private boolean recoverFrames;
     private final Set<Integer> writtenLogs = Collections.synchronizedSet(new HashSet<>());
     private final ByteArrayOutputStream baos = new ByteArrayOutputStream();
 
@@ -56,35 +57,39 @@ public class LoggingOutputStream extends java.io.OutputStream {
 
     /** Drops lines timestamped at or before {@code floor}, except the {@code ::{...}::} ones stripped of their log content, from every container, and seeds {@link #getLastTimestamp()} with it. */
     public synchronized void resumeAfter(Instant floor) {
+        resumeAfter(floor, true);
+    }
+
+    /**
+     * @param recoverFrames false to drop the {@code ::{...}::} lines too. Needed when they are not read before the live
+     *        ones, as an old output met later, by the overlap of the final fetch, would replace a newer value.
+     */
+    synchronized void resumeAfter(Instant floor, boolean recoverFrames) {
         this.resumeFloor = Objects.requireNonNull(floor, "The resume floor must not be null.");
+        this.recoverFrames = recoverFrames;
         if (lastTimestamp == null || floor.isAfter(lastTimestamp)) {
             lastTimestamp = floor;
         }
     }
 
-    /** Forgets the resume floor and the last timestamp, so the log is read again from its start. Lines already passed on stay deduplicated. */
-    synchronized void clearResume() {
-        this.resumeFloor = null;
+    /** Forgets the last timestamp, so the log is read again from its start. The floor still applies: only the frames before it are passed on. */
+    synchronized void readAgainFromStart() {
         this.lastTimestamp = null;
     }
 
     /**
      * Handles a line read back from before the resume floor.
      *
-     * @return false, without consuming the line, once it is newer than the floor
+     * @return the timestamp of the line, which is not consumed when newer than the floor, or null if it has none
      */
-    synchronized boolean replay(byte[] line) {
+    synchronized Instant replay(byte[] line) {
         var timestamp = parseTimestamp(splitTimestamp(new String(line).trim())[0]);
         // A line without a timestamp is a kubelet notice rather than container output.
-        if (timestamp == null) {
-            return true;
+        if (timestamp != null && !timestamp.isAfter(resumeFloor)) {
+            baos.writeBytes(line);
+            send();
         }
-        if (resumeFloor == null || timestamp.isAfter(resumeFloor)) {
-            return false;
-        }
-        baos.writeBytes(line);
-        send();
-        return true;
+        return timestamp;
     }
 
     @Override
@@ -137,6 +142,13 @@ public class LoggingOutputStream extends java.io.OutputStream {
         var message = newTimestamp == null ? lineWithTimestamp : parts.length > 1 ? parts[1] : "";
 
         if (resumeFloor != null && newTimestamp != null && !newTimestamp.isAfter(resumeFloor)) {
+            // Back at the position after readAgainFromStart(), later reads can start from here.
+            if (lastTimestamp == null && newTimestamp.equals(resumeFloor)) {
+                lastTimestamp = resumeFloor;
+            }
+            if (!recoverFrames) {
+                return;
+            }
             // Only the ::{...}:: lines are passed on again, the rest costs no deduplication memory.
             var replayed = ReplayedLogLine.filter(message);
             if (replayed.isPresent() && writtenLogs.add(lineWithTimestamp.hashCode())) {

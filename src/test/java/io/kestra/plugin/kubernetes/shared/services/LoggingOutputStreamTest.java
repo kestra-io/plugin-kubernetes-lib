@@ -116,6 +116,22 @@ class LoggingOutputStreamTest {
         assertThat(consumer.lines).containsExactly("::{\"outputs\":{\"early\":\"value\"}}::");
     }
 
+    // Otherwise a quiet pod would have its whole log read again at every refresh.
+    @Test
+    void readAgainFromStartRestoresTheLastTimestampOnlyOnceBackAtTheFloor() throws Exception {
+        var floor = Instant.parse("2026-09-15T10:00:02Z");
+        try (var stream = new LoggingOutputStream(new CollectingLogConsumer())) {
+            stream.resumeAfter(floor);
+            stream.readAgainFromStart();
+
+            stream.write("2026-09-15T10:00:01Z plain\n".getBytes(StandardCharsets.UTF_8));
+            assertThat(stream.getLastTimestamp()).isNull();
+
+            stream.write("2026-09-15T10:00:02Z position\n".getBytes(StandardCharsets.UTF_8));
+            assertThat(stream.getLastTimestamp()).isEqualTo(floor);
+        }
+    }
+
     private static void write(AbstractLogConsumer consumer, String payload) throws Exception {
         try (var stream = new LoggingOutputStream(consumer)) {
             stream.write(payload.getBytes(StandardCharsets.UTF_8));

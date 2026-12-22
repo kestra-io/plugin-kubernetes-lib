@@ -1,6 +1,7 @@
 package io.kestra.plugin.kubernetes.shared.services;
 
 import java.util.List;
+import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
 
@@ -24,6 +25,20 @@ class ReplayedLogLineTest {
     void removesLogsFromAFrame() {
         assertThat(ReplayedLogLine.filter("::{\"outputs\":{\"a\":1},\"logs\":[{\"level\":\"INFO\",\"message\":\"hello\"}]}::"))
             .contains("::{\"outputs\":{\"a\":1}}::");
+    }
+
+    // As printed by Python's json.dumps. Raw, these characters are line terminators and core no longer matches the frame, so it logs it.
+    @Test
+    void keepsLineTerminatorsEscapedSoThatCoreStillMatchesTheFrame() {
+        var core = Pattern.compile("^::(\\{.*})::$");
+        List.of("\\u2028", "\\u2029", "\\u0085").forEach(escaped -> {
+            var frame = "::{\"encryptedOutputs\":{\"token\":\"abc" + escaped + "def\"}}::";
+            var nested = "::{\"otlp\":{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\""
+                + frame.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}}]}]}]}}::";
+
+            assertThat(ReplayedLogLine.filter(frame)).as(escaped).get().asString().matches(core).isEqualTo(frame);
+            assertThat(ReplayedLogLine.filter(nested)).as(escaped).get().asString().matches(core).isEqualTo(nested);
+        });
     }
 
     @Test

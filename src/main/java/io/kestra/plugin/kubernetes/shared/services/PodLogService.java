@@ -2,6 +2,7 @@ package io.kestra.plugin.kubernetes.shared.services;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
@@ -56,25 +57,29 @@ public class PodLogService implements AutoCloseable {
     /**
      * For a resumed attempt: skips lines at or before {@code floor} in every container, so lines a sidecar logged before it are not re-read.
      * <p>
-     * This does not recover the outputs of the skipped lines unless they happen to be fetched again, use
+     * This does not recover the outputs of the skipped lines, use
      * {@link #resumeAfter(KubernetesClient, Pod, String, Instant, RunContext)} for that.
      */
     public void resumeAfter(Instant floor) {
         this.resumeFloor = floor;
         if (outputStream != null) {
-            outputStream.resumeAfter(floor);
+            outputStream.resumeAfter(floor, false);
         }
     }
 
     /**
      * Like {@link #resumeAfter(Instant)}, but first reads the log of {@code containerName} from its start up to
      * {@code floor}, so the outputs, metrics and assets of those lines reach the consumer without their log content.
-     * If that read fails, the floor is dropped and the whole log is read again. Call it after
-     * {@link #setLogConsumer} and before {@link #watch}.
+     * If that read fails or ends before {@code floor}, {@link #watch} and {@link #fetchFinalLogs} read the log from its
+     * start instead, still without logging the lines up to {@code floor} again. Call it after {@link #setLogConsumer}
+     * and before {@link #watch}.
+     * <p>
+     * Only the log file the kubelet currently serves can be read: outputs in a file it already rotated are not recovered.
      */
     public void resumeAfter(KubernetesClient client, Pod pod, String containerName, Instant floor, RunContext runContext) {
         Objects.requireNonNull(outputStream, "setLogConsumer() must be called before resumeAfter().");
-        resumeAfter(floor);
+        resumeFloor = floor;
+        outputStream.resumeAfter(floor, true);
 
         try (
             var log = new BufferedInputStream(
@@ -86,14 +91,13 @@ public class PodLogService implements AutoCloseable {
                     .getLogInputStream()
             )
         ) {
-            replay(log);
+            replay(log, floor);
         } catch (IOException | KubernetesClientException e) {
-            resumeFloor = null;
-            outputStream.clearResume();
+            outputStream.readAgainFromStart();
             // An interrupted read means the task is being stopped, not that the log is unreadable.
             if (!Thread.currentThread().isInterrupted()) {
                 runContext.logger().warn(
-                    "Unable to read the log of pod '{}' before the recorded position, log lines may be repeated: {}",
+                    "Unable to read the log of pod '{}' up to the recorded position, reading it again from its start: {}",
                     pod.getMetadata().getName(), e.getMessage()
                 );
             }
@@ -101,7 +105,8 @@ public class PodLogService implements AutoCloseable {
     }
 
     // Splits on '\n' only, like LoggingOutputStream: a '\r' belongs to the line.
-    private void replay(InputStream log) throws IOException {
+    private void replay(InputStream log, Instant floor) throws IOException {
+        Instant last = null;
         var line = new ByteArrayOutputStream();
         int next;
         while ((next = log.read()) != -1) {
@@ -112,18 +117,29 @@ public class PodLogService implements AutoCloseable {
             if (Thread.currentThread().isInterrupted()) {
                 throw new InterruptedIOException("Interrupted while reading the log");
             }
-            if (!outputStream.replay(line.toByteArray())) {
-                return;
+            var timestamp = outputStream.replay(line.toByteArray());
+            if (timestamp != null) {
+                last = timestamp;
+                if (last.isAfter(floor)) {
+                    return;
+                }
             }
             line.reset();
         }
-        outputStream.replay(line.toByteArray());
+        var timestamp = outputStream.replay(line.toByteArray());
+        if (timestamp != null) {
+            last = timestamp;
+        }
+        // The API server ends the response normally when it loses the kubelet, and the line at the floor is always in a full log.
+        if (last == null || last.isBefore(floor)) {
+            throw new EOFException("the log ended before " + floor);
+        }
     }
 
     private LoggingOutputStream newOutputStream(AbstractLogConsumer logConsumer) {
         var stream = new LoggingOutputStream(logConsumer);
         if (resumeFloor != null) {
-            stream.resumeAfter(resumeFloor);
+            stream.resumeAfter(resumeFloor, false);
         }
         return stream;
     }

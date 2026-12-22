@@ -418,7 +418,7 @@ public class PodLogServiceTest {
     }
 
     @Test
-    void resumeAfterReadsTheWholeLogAgainWhenTheReadFailsPartWay() throws Exception {
+    void resumeAfterReadsTheLogAgainWithoutRepeatingPlainLinesWhenTheReadFailsPartWay() throws Exception {
         var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
         when(logBuilder.getLogInputStream()).thenReturn(new SequenceInputStream(
             stream("2026-09-15T10:00:00Z ::{\"outputs\":{\"early\":\"value\"}}::\n"),
@@ -438,19 +438,21 @@ public class PodLogServiceTest {
             svc.resumeAfter(call.client(), call.pod(), "main", Instant.parse("2026-09-15T10:00:02Z"), call.runContext());
 
             assertNull(svc.getOutputStream().getLastTimestamp());
-            verify(logger).warn(contains("log lines may be repeated"), eq("test-pod"), eq("connection reset"));
+            verify(logger).warn(contains("reading it again from its start"), eq("test-pod"), eq("connection reset"));
 
             svc.fetchFinalLogs(call.client(), call.pod(), call.runContext());
         }
 
         verify(logBuilder).sinceTime(null);
         verify(call.consumer()).accept(EARLY_FRAME, false);
-        verify(call.consumer()).accept("before\rstill before", false);
         verify(call.consumer()).accept("after", false);
+        verify(call.consumer()).accept("much later", false);
+        // the plain line before the position was logged by the previous attempt
+        Mockito.verifyNoMoreInteractions(call.consumer());
     }
 
     @Test
-    void resumeAfterDropsTheFloorWhenTheLogCannotBeRequested() throws Exception {
+    void resumeAfterReadsFromTheStartWhenTheLogCannotBeRequested() throws Exception {
         var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
         when(logBuilder.getLogInputStream()).thenThrow(new KubernetesClientException("not found", 404, null));
         when(logBuilder.watchLog(any())).thenReturn(mock(LogWatch.class));
@@ -463,6 +465,78 @@ public class PodLogServiceTest {
 
             verify(logBuilder, Mockito.timeout(5_000)).sinceTime(null);
         }
+    }
+
+    // The API server ends the response normally when it loses the kubelet.
+    @Test
+    void resumeAfterReadsTheLogAgainWhenItEndsBeforeTheFloor() throws Exception {
+        var log = """
+            2026-09-15T10:00:00Z plain
+            2026-09-15T10:00:01Z ::{"outputs":{"early":"value"}}::
+            2026-09-15T10:00:02Z position
+            2026-09-15T10:00:03Z after
+            """;
+        for (var cut : List.of("", "2026-09-15T10:00:00Z plain\n", "2026-09-15T10:00:00Z pl")) {
+            var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
+            when(logBuilder.getLogInputStream()).thenReturn(stream(cut));
+            when(logBuilder.getLog()).thenReturn(log);
+            var call = logCall(logBuilder);
+            var logger = call.runContext().logger();
+
+            try (var svc = new PodLogService()) {
+                svc.setLogConsumer(call.consumer());
+                svc.resumeAfter(call.client(), call.pod(), "main", Instant.parse("2026-09-15T10:00:02Z"), call.runContext());
+
+                assertNull(svc.getOutputStream().getLastTimestamp());
+                verify(logger).warn(contains("reading it again from its start"), eq("test-pod"), contains("ended before"));
+
+                svc.fetchFinalLogs(call.client(), call.pod(), call.runContext());
+            }
+
+            verify(call.consumer()).accept(EARLY_FRAME, false);
+            verify(call.consumer()).accept("after", false);
+            Mockito.verifyNoMoreInteractions(call.consumer());
+        }
+    }
+
+    @Test
+    void resumeAfterAcceptsALogEndingAtTheFloor() throws Exception {
+        var floor = Instant.parse("2026-09-15T10:00:02Z");
+        for (var end : List.of("\n", "")) {
+            var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
+            when(logBuilder.getLogInputStream()).thenReturn(stream("2026-09-15T10:00:02Z position" + end));
+            var call = logCall(logBuilder);
+            var logger = call.runContext().logger();
+
+            try (var svc = new PodLogService()) {
+                svc.setLogConsumer(call.consumer());
+                svc.resumeAfter(call.client(), call.pod(), "main", floor, call.runContext());
+
+                assertEquals(floor, svc.getOutputStream().getLastTimestamp());
+                Mockito.verifyNoInteractions(logger);
+            }
+        }
+    }
+
+    @Test
+    void resumeAfterWithoutReplayDoesNotLetAnOldOutputReplaceANewerOne() throws Exception {
+        var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
+        when(logBuilder.getLog()).thenReturn("""
+            2026-09-15T10:00:00Z ::{"outputs":{"x":"old"}}::
+            2026-09-15T10:00:03Z ::{"outputs":{"x":"new"}}::
+            """);
+        var call = logCall(logBuilder);
+
+        try (var svc = new PodLogService()) {
+            svc.setLogConsumer(call.consumer());
+            svc.resumeAfter(Instant.parse("2026-09-15T10:00:02Z"));
+            // delivered live, the final fetch then reads an overlap from before the floor
+            svc.getOutputStream().write("2026-09-15T10:00:03Z ::{\"outputs\":{\"x\":\"new\"}}::\n".getBytes(StandardCharsets.UTF_8));
+            svc.fetchFinalLogs(call.client(), call.pod(), call.runContext());
+        }
+
+        verify(call.consumer()).accept("::{\"outputs\":{\"x\":\"new\"}}::", false);
+        Mockito.verifyNoMoreInteractions(call.consumer());
     }
 
     @Test

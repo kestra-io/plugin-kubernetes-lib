@@ -5,8 +5,10 @@ import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.json.JsonWriteFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import io.kestra.core.serializers.JacksonMapper;
@@ -20,6 +22,8 @@ final class ReplayedLogLine {
     // Same syntax as core's TaskLogLineMatcher, which does not expose it.
     private static final Pattern FRAME = Pattern.compile("^::(\\{.*})::$");
     private static final ObjectMapper MAPPER = JacksonMapper.ofJson(false);
+    // A raw U+2028, U+2029 or U+0085 is a line terminator for core's pattern: the line would no longer match and would be logged, secrets included.
+    private static final ObjectWriter WRITER = MAPPER.writer().with(JsonWriteFeature.ESCAPE_NON_ASCII);
 
     private ReplayedLogLine() {
     }
@@ -41,7 +45,7 @@ final class ReplayedLogLine {
                     frame.remove("otlp");
                 }
             }
-            return frame.isEmpty() ? Optional.empty() : Optional.of("::" + MAPPER.writeValueAsString(frame) + "::");
+            return frame.isEmpty() ? Optional.empty() : Optional.of("::" + WRITER.writeValueAsString(frame) + "::");
         } catch (JsonProcessingException e) {
             return Optional.empty();
         }

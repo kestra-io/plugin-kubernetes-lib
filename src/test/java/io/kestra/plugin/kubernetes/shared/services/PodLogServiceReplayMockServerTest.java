@@ -36,7 +36,7 @@ class PodLogServiceReplayMockServerTest {
 
     @Test
     void readsTheLogFromItsStart() throws Exception {
-        server.expect().get().withPath(LOG_PATH).andReturn(200, "2026-09-15T10:00:00Z ::{\"outputs\":{\"a\":1}}::\n").once();
+        server.expect().get().withPath(LOG_PATH).andReturn(200, "2026-09-15T10:00:00Z ::{\"outputs\":{\"a\":1}}::\n2026-09-15T10:00:02Z position\n").once();
         var lines = new CopyOnWriteArrayList<String>();
 
         try (var svc = resume(lines, mock(Logger.class))) {
@@ -47,7 +47,7 @@ class PodLogServiceReplayMockServerTest {
     }
 
     @Test
-    void dropsTheFloorWhenTheServerRefuses() throws Exception {
+    void readsAgainFromTheStartWhenTheServerRefuses() throws Exception {
         server.expect().get().withPath(LOG_PATH).andReturn(403, "forbidden").once();
         var lines = new CopyOnWriteArrayList<String>();
         var logger = mock(Logger.class);
@@ -57,7 +57,7 @@ class PodLogServiceReplayMockServerTest {
         }
 
         assertThat(lines).isEmpty();
-        verify(logger).warn(contains("log lines may be repeated"), eq("p"), anyString());
+        verify(logger).warn(contains("reading it again from its start"), eq("p"), anyString());
     }
 
     private PodLogService resume(CopyOnWriteArrayList<String> lines, Logger logger) {
