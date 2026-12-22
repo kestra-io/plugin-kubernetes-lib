@@ -4,10 +4,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -56,12 +54,37 @@ public class LoggingOutputStream extends java.io.OutputStream {
         return lastTimestamp;
     }
 
-    /** Drops lines timestamped at or before {@code floor}, from every container, and seeds {@link #getLastTimestamp()} with it. */
+    /** Drops lines timestamped at or before {@code floor}, except the {@code ::{...}::} ones stripped of their log content, from every container, and seeds {@link #getLastTimestamp()} with it. */
     public synchronized void resumeAfter(Instant floor) {
         this.resumeFloor = Objects.requireNonNull(floor, "The resume floor must not be null.");
         if (lastTimestamp == null || floor.isAfter(lastTimestamp)) {
             lastTimestamp = floor;
         }
+    }
+
+    /** Forgets the resume floor and the last timestamp, so the log is read again from its start. Lines already passed on stay deduplicated. */
+    synchronized void clearResume() {
+        this.resumeFloor = null;
+        this.lastTimestamp = null;
+    }
+
+    /**
+     * Handles a line read back from before the resume floor.
+     *
+     * @return false, without consuming the line, once it is newer than the floor
+     */
+    synchronized boolean replay(byte[] line) {
+        var timestamp = parseTimestamp(splitTimestamp(new String(line).trim())[0]);
+        // A line without a timestamp is a kubelet notice rather than container output.
+        if (timestamp == null) {
+            return true;
+        }
+        if (resumeFloor == null || timestamp.isAfter(resumeFloor)) {
+            return false;
+        }
+        baos.writeBytes(line);
+        send();
+        return true;
     }
 
     @Override
@@ -108,6 +131,20 @@ public class LoggingOutputStream extends java.io.OutputStream {
             return;
         }
 
+        var parts = splitTimestamp(lineWithTimestamp);
+        var newTimestamp = parseTimestamp(parts[0]);
+        // Without a valid timestamp, use the line as-is
+        var message = newTimestamp == null ? lineWithTimestamp : parts.length > 1 ? parts[1] : "";
+
+        if (resumeFloor != null && newTimestamp != null && !newTimestamp.isAfter(resumeFloor)) {
+            // Only the ::{...}:: lines are passed on again, the rest costs no deduplication memory.
+            var replayed = ReplayedLogLine.filter(message);
+            if (replayed.isPresent() && writtenLogs.add(lineWithTimestamp.hashCode())) {
+                emit(replayed.get());
+            }
+            return;
+        }
+
         // Hash-based deduplication: use hash of complete line (timestamp + content)
         // Memory efficient: ~4 bytes per log instead of ~100 bytes
         if (!writtenLogs.add(lineWithTimestamp.hashCode())) {
@@ -115,26 +152,30 @@ public class LoggingOutputStream extends java.io.OutputStream {
             return;
         }
 
-        // Split on the FIRST whitespace run only, to strip the ISO timestamp prefix k8s injects. Splitting on
-        // every run and rejoining with a single space would rewrite the message itself, collapsing any run of
-        // spaces the command actually emitted.
-        List<String> parts = Arrays.asList(lineWithTimestamp.split("\\s+", 2));
-        String message = lineWithTimestamp;
-
-        try {
-            Instant newTimestamp = Instant.parse(parts.get(0));
-            if (resumeFloor != null && !newTimestamp.isAfter(resumeFloor)) {
-                return;
-            }
-            // Only update lastTimestamp if the new timestamp is newer (handles out-of-order log arrivals)
-            if (lastTimestamp == null || newTimestamp.isAfter(lastTimestamp)) {
-                lastTimestamp = newTimestamp;
-            }
-            message = parts.size() > 1 ? parts.get(1) : "";
-        } catch (DateTimeParseException ignored) {
-            // No valid timestamp, use line as-is
+        // Only update lastTimestamp if the new timestamp is newer (handles out-of-order log arrivals)
+        if (newTimestamp != null && (lastTimestamp == null || newTimestamp.isAfter(lastTimestamp))) {
+            lastTimestamp = newTimestamp;
         }
 
+        emit(message);
+    }
+
+    // Split on the FIRST whitespace run only, to strip the ISO timestamp prefix k8s injects. Splitting on
+    // every run and rejoining with a single space would rewrite the message itself, collapsing any run of
+    // spaces the command actually emitted.
+    private static String[] splitTimestamp(String line) {
+        return line.split("\\s+", 2);
+    }
+
+    private static Instant parseTimestamp(String value) {
+        try {
+            return Instant.parse(value);
+        } catch (DateTimeParseException ignored) {
+            return null;
+        }
+    }
+
+    private void emit(String message) {
         // Rate limiting: add small delay between emissions to prevent overwhelming async queue
         long now = System.nanoTime();
         long timeSinceLastEmission = now - lastEmissionNanos;

@@ -1,7 +1,12 @@
 package io.kestra.plugin.kubernetes.shared.services;
 
+import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -11,6 +16,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -26,6 +32,7 @@ import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodList;
 import io.fabric8.kubernetes.api.model.PodSpec;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.fabric8.kubernetes.client.dsl.ContainerResource;
 import io.fabric8.kubernetes.client.dsl.LogWatch;
 import io.fabric8.kubernetes.client.dsl.MixedOperation;
@@ -36,6 +43,7 @@ import io.fabric8.kubernetes.client.dsl.TimestampBytesLimitTerminateTimeTailPret
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -335,5 +343,145 @@ public class PodLogServiceTest {
         verify(logBuilder).sinceTime(floor.minus(Duration.ofSeconds(60)).toString());
         verify(call.consumer()).accept("after", false);
         verify(call.consumer(), Mockito.never()).accept("before", false);
+    }
+
+    private static final String PREVIOUS_ATTEMPT_LOG = """
+        2026-09-15T10:00:00Z ::{"outputs":{"early":"value"}}::
+        2026-09-15T10:00:01Z before\rstill before
+        2026-09-15T10:00:03Z after
+        2026-09-15T10:00:04Z much later
+        """;
+    private static final String EARLY_FRAME = "::{\"outputs\":{\"early\":\"value\"}}::";
+
+    @Test
+    void resumeAfterRecoversTheFramesAndFetchFinalLogsDoesNotPassThemTwice() throws Exception {
+        var floor = Instant.parse("2026-09-15T10:00:02Z");
+        var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
+        var closed = new AtomicBoolean();
+        when(logBuilder.getLogInputStream()).thenReturn(new FilterInputStream(stream(PREVIOUS_ATTEMPT_LOG)) {
+            @Override
+            public void close() {
+                closed.set(true);
+            }
+        });
+        when(logBuilder.getLog()).thenReturn(PREVIOUS_ATTEMPT_LOG);
+        var call = logCall(logBuilder);
+
+        try (var svc = new PodLogService()) {
+            svc.setLogConsumer(call.consumer());
+            svc.resumeAfter(call.client(), call.pod(), "main", floor, call.runContext());
+
+            // the lines after the floor belong to the live stream
+            verify(call.consumer()).accept(EARLY_FRAME, false);
+            Mockito.verifyNoMoreInteractions(call.consumer());
+            assertTrue(closed.get());
+            assertEquals(floor, svc.getOutputStream().getLastTimestamp());
+
+            svc.fetchFinalLogs(call.client(), call.pod(), call.runContext());
+        }
+
+        verify(call.consumer()).accept(EARLY_FRAME, false);
+        verify(call.consumer()).accept("after", false);
+        verify(call.consumer()).accept("much later", false);
+        Mockito.verifyNoMoreInteractions(call.consumer());
+    }
+
+    @Test
+    void resumeAfterStopsReadingAtTheFirstLineAfterTheFloor() throws Exception {
+        var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
+        var readPastTheFloor = new AtomicBoolean();
+        when(logBuilder.getLogInputStream()).thenReturn(new SequenceInputStream(
+            stream("2026-09-15T10:00:03Z after\n"),
+            new InputStream() {
+                @Override
+                public int read() {
+                    readPastTheFloor.set(true);
+                    return -1;
+                }
+            }
+        ) {
+            // BufferedInputStream reads ahead as long as bytes are reported available
+            @Override
+            public int available() {
+                return 0;
+            }
+        });
+        var call = logCall(logBuilder);
+
+        try (var svc = new PodLogService()) {
+            svc.setLogConsumer(call.consumer());
+            svc.resumeAfter(call.client(), call.pod(), "main", Instant.parse("2026-09-15T10:00:02Z"), call.runContext());
+        }
+
+        assertFalse(readPastTheFloor.get());
+        Mockito.verifyNoInteractions(call.consumer());
+    }
+
+    @Test
+    void resumeAfterReadsTheWholeLogAgainWhenTheReadFailsPartWay() throws Exception {
+        var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
+        when(logBuilder.getLogInputStream()).thenReturn(new SequenceInputStream(
+            stream("2026-09-15T10:00:00Z ::{\"outputs\":{\"early\":\"value\"}}::\n"),
+            new InputStream() {
+                @Override
+                public int read() throws IOException {
+                    throw new IOException("connection reset");
+                }
+            }
+        ));
+        when(logBuilder.getLog()).thenReturn(PREVIOUS_ATTEMPT_LOG);
+        var call = logCall(logBuilder);
+        var logger = call.runContext().logger();
+
+        try (var svc = new PodLogService()) {
+            svc.setLogConsumer(call.consumer());
+            svc.resumeAfter(call.client(), call.pod(), "main", Instant.parse("2026-09-15T10:00:02Z"), call.runContext());
+
+            assertNull(svc.getOutputStream().getLastTimestamp());
+            verify(logger).warn(contains("log lines may be repeated"), eq("test-pod"), eq("connection reset"));
+
+            svc.fetchFinalLogs(call.client(), call.pod(), call.runContext());
+        }
+
+        verify(logBuilder).sinceTime(null);
+        verify(call.consumer()).accept(EARLY_FRAME, false);
+        verify(call.consumer()).accept("before\rstill before", false);
+        verify(call.consumer()).accept("after", false);
+    }
+
+    @Test
+    void resumeAfterDropsTheFloorWhenTheLogCannotBeRequested() throws Exception {
+        var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
+        when(logBuilder.getLogInputStream()).thenThrow(new KubernetesClientException("not found", 404, null));
+        when(logBuilder.watchLog(any())).thenReturn(mock(LogWatch.class));
+        var call = logCall(logBuilder);
+
+        try (var svc = new PodLogService()) {
+            svc.setLogConsumer(call.consumer());
+            svc.resumeAfter(call.client(), call.pod(), "main", Instant.parse("2026-09-15T10:00:02Z"), call.runContext());
+            svc.watch(call.client(), call.pod(), call.consumer(), call.runContext(), "main");
+
+            verify(logBuilder, Mockito.timeout(5_000)).sinceTime(null);
+        }
+    }
+
+    @Test
+    void resumeAfterStopsWithoutWarningWhenInterrupted() throws Exception {
+        var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
+        when(logBuilder.getLogInputStream()).thenReturn(stream(PREVIOUS_ATTEMPT_LOG));
+        var call = logCall(logBuilder);
+
+        try (var svc = new PodLogService()) {
+            svc.setLogConsumer(call.consumer());
+            Thread.currentThread().interrupt();
+            svc.resumeAfter(call.client(), call.pod(), "main", Instant.parse("2026-09-15T10:00:02Z"), call.runContext());
+
+            assertTrue(Thread.interrupted());
+            Mockito.verifyNoInteractions(call.consumer(), call.runContext().logger());
+        }
+    }
+
+    private static InputStream stream(String log) {
+        return new ByteArrayInputStream(log.getBytes(StandardCharsets.UTF_8));
     }
 }

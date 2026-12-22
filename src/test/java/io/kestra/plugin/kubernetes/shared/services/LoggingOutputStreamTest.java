@@ -94,6 +94,28 @@ class LoggingOutputStreamTest {
         assertThat(consumer.lines).containsExactly("after");
     }
 
+    @Test
+    void resumeAfterStillPassesOnTheFramesBeforeTheFloorWithoutTheirLogContent() throws Exception {
+        var consumer = new CollectingLogConsumer();
+
+        try (var stream = new LoggingOutputStream(consumer)) {
+            stream.resumeAfter(Instant.parse("2026-09-15T10:00:02Z"));
+            var lines = """
+                2026-09-15T10:00:00Z plain
+                2026-09-15T10:00:01Z ::{"outputs":{"early":"value"},"logs":[{"level":"INFO","message":"hello"}]}::
+                2026-09-15T10:00:02Z ::{"logs":[{"level":"INFO","message":"hello"}]}::
+                """.getBytes(StandardCharsets.UTF_8);
+            stream.write(lines);
+            // fetchFinalLogs reads an overlap again, which must not count a metric twice
+            stream.write(lines);
+            stream.flush();
+
+            assertThat(stream.getLastTimestamp()).isEqualTo(Instant.parse("2026-09-15T10:00:02Z"));
+        }
+
+        assertThat(consumer.lines).containsExactly("::{\"outputs\":{\"early\":\"value\"}}::");
+    }
+
     private static void write(AbstractLogConsumer consumer, String payload) throws Exception {
         try (var stream = new LoggingOutputStream(consumer)) {
             stream.write(payload.getBytes(StandardCharsets.UTF_8));

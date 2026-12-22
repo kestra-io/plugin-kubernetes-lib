@@ -1,6 +1,10 @@
 package io.kestra.plugin.kubernetes.shared.services;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -49,12 +53,71 @@ public class PodLogService implements AutoCloseable {
         }
     }
 
-    /** For a resumed attempt: skips lines at or before {@code floor} in every container, so lines a sidecar logged before it are not re-read. */
+    /**
+     * For a resumed attempt: skips lines at or before {@code floor} in every container, so lines a sidecar logged before it are not re-read.
+     * <p>
+     * This does not recover the outputs of the skipped lines unless they happen to be fetched again, use
+     * {@link #resumeAfter(KubernetesClient, Pod, String, Instant, RunContext)} for that.
+     */
     public void resumeAfter(Instant floor) {
         this.resumeFloor = floor;
         if (outputStream != null) {
             outputStream.resumeAfter(floor);
         }
+    }
+
+    /**
+     * Like {@link #resumeAfter(Instant)}, but first reads the log of {@code containerName} from its start up to
+     * {@code floor}, so the outputs, metrics and assets of those lines reach the consumer without their log content.
+     * If that read fails, the floor is dropped and the whole log is read again. Call it after
+     * {@link #setLogConsumer} and before {@link #watch}.
+     */
+    public void resumeAfter(KubernetesClient client, Pod pod, String containerName, Instant floor, RunContext runContext) {
+        Objects.requireNonNull(outputStream, "setLogConsumer() must be called before resumeAfter().");
+        resumeAfter(floor);
+
+        try (
+            var log = new BufferedInputStream(
+                PodService.podRef(client, pod)
+                    .inContainer(containerName)
+                    // See withReadyWaitTimeout(0) comment on watchLog() below.
+                    .withReadyWaitTimeout(0)
+                    .usingTimestamps()
+                    .getLogInputStream()
+            )
+        ) {
+            replay(log);
+        } catch (IOException | KubernetesClientException e) {
+            resumeFloor = null;
+            outputStream.clearResume();
+            // An interrupted read means the task is being stopped, not that the log is unreadable.
+            if (!Thread.currentThread().isInterrupted()) {
+                runContext.logger().warn(
+                    "Unable to read the log of pod '{}' before the recorded position, log lines may be repeated: {}",
+                    pod.getMetadata().getName(), e.getMessage()
+                );
+            }
+        }
+    }
+
+    // Splits on '\n' only, like LoggingOutputStream: a '\r' belongs to the line.
+    private void replay(InputStream log) throws IOException {
+        var line = new ByteArrayOutputStream();
+        int next;
+        while ((next = log.read()) != -1) {
+            if (next != '\n') {
+                line.write(next);
+                continue;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedIOException("Interrupted while reading the log");
+            }
+            if (!outputStream.replay(line.toByteArray())) {
+                return;
+            }
+            line.reset();
+        }
+        outputStream.replay(line.toByteArray());
     }
 
     private LoggingOutputStream newOutputStream(AbstractLogConsumer logConsumer) {
