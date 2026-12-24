@@ -42,7 +42,7 @@ Shared kernel library for the Kestra Kubernetes plugins. Holds code common to [p
 ## What
 
 - `models` — `Connection`, `OAuthTokenProvider`
-- `services` — `ClientService`, `PodService`, `PodLogService`, `InstanceService`, `LoggingOutputStream`
+- `services` — `ClientService`, `PodService`, `PodLogService`, `InstanceService`, `LoggingOutputStream`, `LogCheckpoint`
 - `watchers` — `AbstractWatch`, `PodWatcher`
 
 Published as a plain `java-library` jar. `io.fabric8:kubernetes-client` is exposed as `api`, so consumers inherit it transitively. Both fabric8 HTTP backends ship with it: Vert.x is the default, OkHttp is selected only when a connection opts into HTTP/2 or a websocket keepalive ping.
