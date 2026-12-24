@@ -42,6 +42,61 @@ class LoggingOutputStreamTest {
     }
 
     @Test
+    void cutsALineThatNeverEnds() throws Exception {
+        var consumer = new CollectingLogConsumer();
+        var stream = new LoggingOutputStream(consumer);
+
+        stream.write(("a".repeat(LoggingOutputStream.DEFAULT_MAX_LINE_BYTES + 10) + "\nnext\n").getBytes(StandardCharsets.UTF_8));
+
+        assertThat(consumer.lines).containsExactly(
+            "a".repeat(LoggingOutputStream.DEFAULT_MAX_LINE_BYTES), "The previous line was cut at 10485760 bytes.", "next"
+        );
+    }
+
+    @Test
+    void keepsTheFirstLineAfterAReconnectionInTheMiddleOfACutLine() throws Exception {
+        var consumer = new CollectingLogConsumer();
+        var stream = new LoggingOutputStream(consumer);
+        stream.write("a".repeat(LoggingOutputStream.DEFAULT_MAX_LINE_BYTES + 10).getBytes(StandardCharsets.UTF_8));
+
+        stream.onReconnect();
+        stream.write("next\n".getBytes(StandardCharsets.UTF_8));
+
+        assertThat(consumer.lines).last().isEqualTo("next");
+    }
+
+    @Test
+    void keepsALineOfExactlyTheLimitAfterItsTimestamp() throws Exception {
+        var consumer = new CollectingLogConsumer();
+        var line = "a".repeat(LoggingOutputStream.DEFAULT_MAX_LINE_BYTES);
+
+        write(consumer, "2026-09-15T10:00:00.123456789Z " + line + "\n");
+
+        assertThat(consumer.lines).containsExactly(line);
+    }
+
+    @Test
+    void doesNotMixTheLineOfAContainerWithACutLineOfAnother() throws Exception {
+        var consumer = new CollectingLogConsumer();
+        var stream = new LoggingOutputStream(consumer);
+
+        stream.streamOf("main").write("a".repeat(LoggingOutputStream.DEFAULT_MAX_LINE_BYTES + 10).getBytes(StandardCharsets.UTF_8));
+        stream.streamOf("sidecar").write("from the sidecar\n".getBytes(StandardCharsets.UTF_8));
+
+        assertThat(consumer.lines).last().isEqualTo("from the sidecar");
+    }
+
+    @Test
+    void neverLogsAnOutputLineThatIsTooLong() throws Exception {
+        var consumer = new CollectingLogConsumer();
+        var stream = new LoggingOutputStream(consumer);
+
+        stream.write(("2026-01-01T00:00:00Z ::{\"encryptedOutputs\":\"" + "a".repeat(LoggingOutputStream.DEFAULT_MAX_LINE_BYTES) + "\"}::\n").getBytes(StandardCharsets.UTF_8));
+
+        assertThat(consumer.lines).singleElement().asString().startsWith("A '::{...}::' line longer than");
+    }
+
+    @Test
     void leavesALineWithoutATimestampAlone() throws Exception {
         var consumer = new CollectingLogConsumer();
 

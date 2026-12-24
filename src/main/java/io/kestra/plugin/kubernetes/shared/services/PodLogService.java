@@ -123,6 +123,7 @@ public class PodLogService implements AutoCloseable {
     private void seedResumeFloor(Instant floor, RunContext runContext) {
         Objects.requireNonNull(outputStream, "setLogConsumer() must be called before resumeAfter().");
         resumeFloor = floor;
+        outputStream.useMaxLineLengthOf(runContext);
         outputStream.resumeAfter(floor, assets -> ReplayedAssets.record(runContext, assets));
     }
 
@@ -170,7 +171,9 @@ public class PodLogService implements AutoCloseable {
         int next;
         while ((next = log.read()) != -1) {
             if (next != '\n') {
-                line.write(next);
+                if (line.size() <= outputStream.maxLineBytes() + LoggingOutputStream.MAX_TIMESTAMP_BYTES) {
+                    line.write(next);
+                }
                 continue;
             }
             if (Thread.currentThread().isInterrupted()) {
@@ -230,6 +233,7 @@ public class PodLogService implements AutoCloseable {
         closing.set(false);
         scheduledExecutor = Executors.newSingleThreadScheduledExecutor(ThreadMainFactoryBuilder.build("k8s-log"));
         setLogConsumer(logConsumer);
+        outputStream.useMaxLineLengthOf(runContext);
         AtomicBoolean started = new AtomicBoolean(false);
         AtomicReference<Instant> lastReconnection = new AtomicReference<>(Instant.now(clock));
         AtomicReference<String> lastReconnectLogKey = new AtomicReference<>();
@@ -269,6 +273,7 @@ public class PodLogService implements AutoCloseable {
                         return;
                     }
                     closePodLogs();
+                    outputStream.onReconnect();
 
                     PodResource podResource = PodService.podRef(client, pod);
 
@@ -301,7 +306,7 @@ public class PodLogService implements AutoCloseable {
                                     .sinceTime(
                                         lastTimestamp != null ? lastTimestamp.plusNanos(1).toString() : null
                                     )
-                                    .watchLog(outputStream);
+                                    .watchLog(outputStream.streamOf(container.getName()));
                             registerPodLog(watch);
                         } catch (KubernetesClientException e) {
                             if (e.getCode() == 404) {
@@ -366,6 +371,7 @@ public class PodLogService implements AutoCloseable {
             }
             outputStream = newOutputStream(logConsumer);
         }
+        outputStream.useMaxLineLengthOf(runContext);
 
         Instant lastTimestamp = outputStream.getLastTimestamp();
         Instant lookbackTime = lastTimestamp != null ? lastTimestamp.minus(Duration.ofSeconds(60)) : null;
@@ -384,27 +390,38 @@ public class PodLogService implements AutoCloseable {
 
         if (pod.getSpec().getContainers().stream().noneMatch(container ->
         {
-            try {
-                String logs = podResource
-                    .inContainer(container.getName())
-                    // See withReadyWaitTimeout(0) comment on watchLog() above: the pod is already
-                    // known Ready by the time we fetch final logs, so skip fabric8's redundant
-                    // internal pod-Ready wait to avoid inheriting the 30s global request timeout.
-                    .withReadyWaitTimeout(0)
-                    .usingTimestamps()
-                    .sinceTime(lookbackTime != null ? lookbackTime.toString() : null)
-                    .getLog();
-
-                if (logs != null && !logs.isEmpty()) {
-                    outputStream.write(logs.getBytes());
-                    outputStream.flush();
-                    return true;
+            var source = "final/" + container.getName();
+            var stream = outputStream.streamOf(source);
+            var received = false;
+            // Streamed, as the log of a container can be larger than the heap.
+            try (
+                var log = new StallGuardInputStream(
+                    podResource
+                        .inContainer(container.getName())
+                        // See withReadyWaitTimeout(0) comment on watchLog() above: the pod is already
+                        // known Ready by the time we fetch final logs, so skip fabric8's redundant
+                        // internal pod-Ready wait to avoid inheriting the 30s global request timeout.
+                        .withReadyWaitTimeout(0)
+                        .usingTimestamps()
+                        .sinceTime(lookbackTime != null ? lookbackTime.toString() : null)
+                        .getLogInputStream(),
+                    replayStallTimeout
+                )
+            ) {
+                var buffer = new byte[8192];
+                for (int read; (read = log.read(buffer)) != -1; ) {
+                    stream.write(buffer, 0, read);
+                    received |= read > 0;
                 }
-                runContext.logger().debug("No logs returned for container '{}'", container.getName());
+                stream.flush();
+                if (!received) {
+                    runContext.logger().debug("No logs returned for container '{}'", container.getName());
+                }
             } catch (IOException e) {
+                outputStream.discard(source);
                 runContext.logger().error("Failed to fetch final logs for container '{}'", container.getName(), e);
             }
-            return false;
+            return received;
         })) {
             // if no container logs were found, the pod likely never started.
             // we fall back to Kubernetes pod events
