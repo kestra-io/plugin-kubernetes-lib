@@ -331,7 +331,7 @@ public class PodLogServiceTest {
     void resumeAfterSeedsFetchFinalLogsAndSkipsAlreadyIngestedLines() throws Exception {
         var floor = Instant.parse("2026-09-15T10:00:02Z");
         var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
-        when(logBuilder.getLog()).thenReturn("2026-09-15T10:00:01Z before\n2026-09-15T10:00:03Z after\n");
+        when(logBuilder.getLogInputStream()).thenReturn(stream("2026-09-15T10:00:01Z before\n2026-09-15T10:00:03Z after\n"));
         var call = logCall(logBuilder);
 
         try (var svc = new PodLogService()) {
@@ -343,6 +343,29 @@ public class PodLogServiceTest {
         verify(logBuilder).sinceTime(floor.minus(Duration.ofSeconds(60)).toString());
         verify(call.consumer()).accept("after", false);
         verify(call.consumer(), Mockito.never()).accept("before", false);
+    }
+
+    @Test
+    void fetchFinalLogsDropsTheUnfinishedLineOfAFailedRead() throws Exception {
+        var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
+        when(logBuilder.getLogInputStream()).thenReturn(new SequenceInputStream(
+            stream("2026-09-15T10:00:01Z complete\n2026-09-15T10:00:02Z ::{\"outputs\":"),
+            new InputStream() {
+                @Override
+                public int read() throws IOException {
+                    throw new IOException("connection reset");
+                }
+            }
+        ));
+        var call = logCall(logBuilder);
+
+        try (var svc = new PodLogService()) {
+            svc.setLogConsumer(call.consumer());
+            svc.fetchFinalLogs(call.client(), call.pod(), call.runContext());
+        }
+
+        verify(call.consumer()).accept("complete", false);
+        Mockito.verifyNoMoreInteractions(call.consumer());
     }
 
     private static final String PREVIOUS_ATTEMPT_LOG = """
@@ -363,8 +386,7 @@ public class PodLogServiceTest {
             public void close() {
                 closed.set(true);
             }
-        });
-        when(logBuilder.getLog()).thenReturn(PREVIOUS_ATTEMPT_LOG);
+        }, stream(PREVIOUS_ATTEMPT_LOG));
         var call = logCall(logBuilder);
 
         try (var svc = new PodLogService()) {
@@ -428,8 +450,7 @@ public class PodLogServiceTest {
                     throw new IOException("connection reset");
                 }
             }
-        ));
-        when(logBuilder.getLog()).thenReturn(PREVIOUS_ATTEMPT_LOG);
+        ), stream(PREVIOUS_ATTEMPT_LOG));
         var call = logCall(logBuilder);
         var logger = call.runContext().logger();
 
@@ -478,8 +499,7 @@ public class PodLogServiceTest {
             """;
         for (var cut : List.of("", "2026-09-15T10:00:00Z plain\n", "2026-09-15T10:00:00Z pl")) {
             var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
-            when(logBuilder.getLogInputStream()).thenReturn(stream(cut));
-            when(logBuilder.getLog()).thenReturn(log);
+            when(logBuilder.getLogInputStream()).thenReturn(stream(cut), stream(log));
             var call = logCall(logBuilder);
             var logger = call.runContext().logger();
 
@@ -521,10 +541,10 @@ public class PodLogServiceTest {
     @Test
     void resumeAfterWithoutReplayDoesNotLetAnOldOutputReplaceANewerOne() throws Exception {
         var logBuilder = mock(TimestampBytesLimitTerminateTimeTailPrettyLoggable.class);
-        when(logBuilder.getLog()).thenReturn("""
+        when(logBuilder.getLogInputStream()).thenReturn(stream("""
             2026-09-15T10:00:00Z ::{"outputs":{"x":"old"}}::
             2026-09-15T10:00:03Z ::{"outputs":{"x":"new"}}::
-            """);
+            """));
         var call = logCall(logBuilder);
 
         try (var svc = new PodLogService()) {
